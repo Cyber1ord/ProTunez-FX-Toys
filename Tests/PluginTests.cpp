@@ -47,7 +47,7 @@ struct Fixture
 TEST_CASE ("Presets: each built effect has the five factory folders with at least two presets each")
 {
     Fixture f;
-    for (auto e : { EffectId::heat, EffectId::echo, EffectId::plate })
+    for (auto e : { EffectId::heat, EffectId::echo, EffectId::plate, EffectId::morph })
     {
         auto cats = f.pm.categories (e);
         for (auto* c : { "Church Vocal", "Podcast Voice", "Choir", "Music", "Creative" })
@@ -136,6 +136,19 @@ struct Proc
         }
         return buf;
     }
+    /** Like run(), but `first` goes in with the first 512-sample block. */
+    juce::AudioBuffer<float> runMidi (juce::AudioBuffer<float> buf, juce::MidiBuffer first)
+    {
+        juce::MidiBuffer empty;
+        for (int i = 0; i < buf.getNumSamples(); i += 512)
+        {
+            const int n = std::min (512, buf.getNumSamples() - i);
+            juce::AudioBuffer<float> sub (buf.getArrayOfWritePointers(), 2, i, n);
+            juce::MidiBuffer& m = i == 0 ? first : empty;
+            p.processBlock (sub, m);
+        }
+        return buf;
+    }
     juce::AudioBuffer<float> silence (int n) { juce::AudioBuffer<float> b (2, n); b.clear(); return run (b); }
 };
 
@@ -154,7 +167,7 @@ int impulseArrival (Proc& pr)
 TEST_CASE ("Review fix: reported latency never changes and every effect lines up with it")
 {
     Proc pr;
-    pr.set ("heat_mix", 0.0f); pr.set ("echo_mix", 0.0f); pr.set ("plate_mix", 0.0f);
+    pr.set ("heat_mix", 0.0f); pr.set ("echo_mix", 0.0f); pr.set ("plate_mix", 0.0f); pr.set ("morph_mix", 0.0f);
     const int lat = pr.p.getLatencySamples();
     REQUIRE (lat == ptfx::Oversampler4x::latency());
     for (int e : { 0, 1, 2, 3 })
@@ -215,4 +228,114 @@ TEST_CASE ("Echo: the chosen style picks its engine")
     Proc pr;
     pr.set ("echo_style", 11.0f);
     REQUIRE (ptfx::params::readEcho (pr.p.apvts).styleIndex == 11);
+}
+
+// ---------------------------------------------------------------- Voice Morph (v0.4)
+#include "../Source/Params/MorphParams.h"
+#include "../Source/DSP/Morph.h"
+
+namespace
+{
+juce::AudioBuffer<float> sineBuffer (double sr, float hz, float amp, int n)
+{
+    juce::AudioBuffer<float> b (2, n);
+    for (int i = 0; i < n; ++i)
+    {
+        const float v = amp * (float) std::sin (2.0 * juce::MathConstants<double>::pi * hz * (double) i / sr);
+        b.setSample (0, i, v); b.setSample (1, i, v);
+    }
+    return b;
+}
+
+bool allFiniteBuf (const juce::AudioBuffer<float>& b)
+{
+    for (int c = 0; c < b.getNumChannels(); ++c)
+        for (int i = 0; i < b.getNumSamples(); ++i) if (! std::isfinite (b.getSample (c, i))) return false;
+    return true;
+}
+
+float peakOf (const juce::AudioBuffer<float>& b)
+{
+    float pk = 0.0f;
+    for (int c = 0; c < b.getNumChannels(); ++c)
+        for (int i = 0; i < b.getNumSamples(); ++i) pk = std::max (pk, std::fabs (b.getSample (c, i)));
+    return pk;
+}
+
+/** Frequency from upward zero crossings between samples [from, to). */
+double zeroCrossHz (const juce::AudioBuffer<float>& b, int from, int to, double sr)
+{
+    int crossings = 0, first = -1, last = -1;
+    for (int i = from + 1; i < to; ++i)
+        if (b.getSample (0, i - 1) < 0.0f && b.getSample (0, i) >= 0.0f)
+        {
+            if (first < 0) first = i;
+            last = i; ++crossings;
+        }
+    return crossings < 2 ? 0.0 : (double) (crossings - 1) * sr / (double) (last - first);
+}
+} // namespace
+
+TEST_CASE ("Voice Morph: parameters reach the engine")
+{
+    Proc pr;
+    pr.set ("morph_pitch", 5.0f); pr.set ("morph_formant", -3.0f); pr.set ("morph_link", 1.0f);
+    pr.set ("morph_mode", 2.0f); pr.set ("morph_key", 2.0f); pr.set ("morph_scale", 1.0f);
+    pr.set ("morph_drive", 50.0f); pr.set ("morph_mix", 40.0f); pr.set ("morph_midi", 1.0f);
+    const auto m = ptfx::params::readMorph (pr.p.apvts);
+    REQUIRE (m.pitch == Approx (5.0f).margin (0.01));
+    REQUIRE (m.formant == Approx (-3.0f).margin (0.01));
+    REQUIRE (m.link);
+    REQUIRE (m.mode == ptfx::Morph::Mode::robot);
+    REQUIRE (m.key == 2);
+    REQUIRE (m.scale == ptfx::Morph::Scale::major);
+    REQUIRE (m.drive == Approx (0.5f).margin (0.001));
+    REQUIRE (m.mix == Approx (0.4f).margin (0.001));
+    REQUIRE (m.midi);
+    REQUIRE (ptfx::isBuilt (EffectId::morph));
+}
+
+TEST_CASE ("Voice Morph: latency stays 36 and the effect lines up with it")
+{
+    Proc pr;
+    pr.set ("effect", 3.0f);
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        if (pass == 0) pr.set ("morph_mix", 0.0f); // Mix 0
+        else pr.set ("morph_mix", 100.0f);          // all defaults = identity path
+        pr.silence (48000);
+        REQUIRE (pr.p.getLatencySamples() == ptfx::Oversampler4x::latency());
+        REQUIRE (impulseArrival (pr) == pr.p.getLatencySamples());
+    }
+}
+
+TEST_CASE ("Voice Morph: a MIDI note from the host sets the Robot pitch")
+{
+    for (int midiOn = 1; midiOn >= 0; --midiOn)
+    {
+        Proc pr;
+        pr.set ("effect", 3.0f);
+        pr.set ("morph_mode", 2.0f); pr.set ("morph_link", 1.0f); pr.set ("morph_midi", (float) midiOn);
+        pr.silence (24000);
+        juce::MidiBuffer first;
+        first.addEvent (juce::MidiMessage::noteOn (1, 60, (juce::uint8) 100), 0);
+        auto out = pr.runMidi (sineBuffer (48000.0, 330.0f, 0.3f, 96000), first);
+        const double hz = zeroCrossHz (out, 48000, 96000, 48000.0);
+        REQUIRE (hz == Approx (midiOn ? 261.63 : 523.25).epsilon (0.01));
+    }
+}
+
+TEST_CASE ("Voice Morph: every factory preset loads and plays finite")
+{
+    Proc pr;
+    pr.set ("effect", 3.0f);
+    REQUIRE (factoryPresets (EffectId::morph).size() == 10);
+    for (const auto& fp : factoryPresets (EffectId::morph))
+    {
+        pr.p.presets.load (EffectId::morph, fp.category, fp.name);
+        auto out = pr.run (sineBuffer (48000.0, 220.0f, 0.3f, 48000));
+        INFO (fp.name);
+        REQUIRE (allFiniteBuf (out));
+        REQUIRE (peakOf (out) < 4.0f);
+    }
 }

@@ -3,6 +3,7 @@
 #include "../EffectIds.h"
 #include "EchoParams.h"
 #include "HeatParams.h"
+#include "MorphParams.h"
 #include "PlateParams.h"
 
 namespace ptfx::params
@@ -17,6 +18,7 @@ inline Layout createLayout()
     addHeatParams (L);
     addEchoParams (L);
     addPlateParams (L);
+    addMorphParams (L);
     return L;
 }
 } // namespace ptfx::params

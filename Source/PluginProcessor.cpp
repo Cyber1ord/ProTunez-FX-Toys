@@ -36,7 +36,8 @@ Effect* ProTunezFXToysProcessor::engine (EffectId e)
         case EffectId::heat:  return &heat;
         case EffectId::echo:  return &echo;
         case EffectId::plate: return &plate;
-        case EffectId::morph: case EffectId::wider: case EffectId::filter: case EffectId::crystal: case EffectId::space:
+        case EffectId::morph: return &morph;
+        case EffectId::wider: case EffectId::filter: case EffectId::crystal: case EffectId::space:
         default:              return nullptr; // not built yet: passes audio through
     }
 }
@@ -55,7 +56,8 @@ void ProTunezFXToysProcessor::pushParams (EffectId e)
         case EffectId::heat:  heat.setParams (params::readHeat (apvts)); break;
         case EffectId::echo:  echo.setParams (params::readEcho (apvts)); break;
         case EffectId::plate: plate.setParams (params::readPlate (apvts)); break;
-        case EffectId::morph: case EffectId::wider: case EffectId::filter: case EffectId::crystal: case EffectId::space:
+        case EffectId::morph: morph.setParams (params::readMorph (apvts)); break;
+        case EffectId::wider: case EffectId::filter: case EffectId::crystal: case EffectId::space:
         default: break;
     }
 }
@@ -85,7 +87,7 @@ void ProTunezFXToysProcessor::runEffect (EffectId e, float* l, float* r, int n)
     if (auto* fx = engine (e)) fx->process (l, r, n);
 }
 
-void ProTunezFXToysProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
+void ProTunezFXToysProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
 {
     juce::ScopedNoDenormals noDenormals;
     const int n = buffer.getNumSamples();
@@ -106,6 +108,16 @@ void ProTunezFXToysProcessor::processBlock (juce::AudioBuffer<float>& buffer, ju
     {
         const juce::SpinLock::ScopedTryLockType lock (patternLock);
         if (lock.isLocked()) { echo.setPattern (pendingPattern); patternDirty.store (false); }
+    }
+
+    // MIDI notes go to Voice Morph whichever effect is running, so keys held across an effect switch stay held.
+    // Events are applied at the start of the block (Ruling B1); nothing here allocates.
+    for (const auto meta : midi)
+    {
+        const auto m = meta.getMessage();
+        if (m.isNoteOn()) morph.noteOn (m.getNoteNumber());
+        else if (m.isNoteOff()) morph.noteOff (m.getNoteNumber());
+        else if (m.isAllNotesOff() || m.isAllSoundOff()) morph.allNotesOff();
     }
 
     // Menu changed: fade out, swap at silence, fade in.

@@ -6,7 +6,7 @@ namespace ptfx
 enum class EffectId { heat = 0, echo, plate, morph, wider, filter, crystal, space };
 constexpr int kNumEffects = 8;
 
-inline bool isBuilt (EffectId e) { return e == EffectId::heat || e == EffectId::echo || e == EffectId::plate; }
+inline bool isBuilt (EffectId e) { return e == EffectId::heat || e == EffectId::echo || e == EffectId::plate || e == EffectId::morph; }
 
 inline const char* effectName (EffectId e)
 {

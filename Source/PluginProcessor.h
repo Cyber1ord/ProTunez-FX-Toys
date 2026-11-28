@@ -2,6 +2,7 @@
 
 #include "DSP/Echo.h"
 #include "DSP/Heat.h"
+#include "DSP/Morph.h"
 #include "DSP/Plate.h"
 #include "EffectIds.h"
 #include "PresetManager.h"
@@ -23,7 +24,7 @@ public:
     bool hasEditor() const override { return true; }
 
     const juce::String getName() const override { return "ProTunez FX Toys"; }
-    bool acceptsMidi() const override { return true; }   // Voice Morph and Filter take MIDI later
+    bool acceptsMidi() const override { return true; }   // Voice Morph takes MIDI (VST3 and standalone)
     bool producesMidi() const override { return false; }
     double getTailLengthSeconds() const override { return 60.0; }
 
@@ -45,6 +46,9 @@ public:
     /** Peak levels for the IN/OUT meters. */
     std::atomic<float> inPeak { 0.0f }, outPeak { 0.0f };
     juce::AudioProcessorParameter* getBypassParameter() const override { return apvts.getParameter ("bypass"); }
+
+    /** The MIDI note Voice Morph is following right now (0..127), or -1 when no key is held. */
+    int getMorphNote() const { return morph.currentNote(); }
 
     /** Echo's custom rhythm pattern (from the Rhythm editor). Message thread only. */
     void setEchoPattern (const ptfx::RhythmPattern& p);
@@ -79,6 +83,7 @@ private:
     ptfx::Heat heat;
     ptfx::Echo echo;
     ptfx::Plate plate;
+    ptfx::Morph morph;
     ptfx::Crossfader fader;
     std::atomic<int> running { 0 };
     int pending = 0;

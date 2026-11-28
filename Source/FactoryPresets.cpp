@@ -65,6 +65,20 @@ const std::vector<FactoryPreset> plate = {
     { "Creative", "Ducked Shimmer", { { "plate_model", 1 }, { "plate_decay", 8.0f }, { "plate_duck", 80 }, { "plate_eq2f", 8000 }, { "plate_eq2g", 6 } } },
 };
 
+// morph_mode: 0 Transpose, 1 Quantize, 2 Robot · morph_scale: 0 Chromatic, 1 Major, 2 Minor, 3 Pentatonic, 4 Blues, 5 Whole tone
+const std::vector<FactoryPreset> morph = {
+    { "Church Vocal", "Octave Down Double", { { "morph_pitch", -12 }, { "morph_mix", 30 } } },
+    { "Church Vocal", "Harmony Third Up", { { "morph_pitch", 4 }, { "morph_mode", 1 }, { "morph_scale", 1 }, { "morph_mix", 40 } } },
+    { "Podcast Voice", "Deep Voice -5", { { "morph_pitch", -5 }, { "morph_formant", -2 } } },
+    { "Podcast Voice", "Anonymous Voice", { { "morph_pitch", -3 }, { "morph_formant", -4 }, { "morph_drive", 10 } } },
+    { "Choir", "Choir Fifth Below", { { "morph_pitch", -7 }, { "morph_mix", 30 } } },
+    { "Choir", "Choir Octave Above", { { "morph_pitch", 12 }, { "morph_mix", 20 } } },
+    { "Music", "Hard Tune Chromatic", { { "morph_mode", 1 } } },
+    { "Music", "Hard Tune C Major", { { "morph_mode", 1 }, { "morph_key", 0 }, { "morph_scale", 1 } } },
+    { "Creative", "Robot Voice", { { "morph_mode", 2 }, { "morph_drive", 30 } } },
+    { "Creative", "Chipmunk", { { "morph_pitch", 12 }, { "morph_link", 1 } } },
+};
+
 const std::vector<FactoryPreset> none;
 } // namespace
 
@@ -75,7 +89,8 @@ const std::vector<FactoryPreset>& factoryPresets (EffectId e)
         case EffectId::heat:  return heat;
         case EffectId::echo:  return echo;
         case EffectId::plate: return plate;
-        case EffectId::morph: case EffectId::wider: case EffectId::filter: case EffectId::crystal: case EffectId::space:
+        case EffectId::morph: return morph;
+        case EffectId::wider: case EffectId::filter: case EffectId::crystal: case EffectId::space:
         default:              return none;
     }
 }
