@@ -14,7 +14,7 @@ ProTunezFXToysProcessor::ProTunezFXToysProcessor()
 {
     running.store ((int) getActiveEffect());
     pending = running.load();
-    setLatencySamples (kLatency);
+    setLatencySamples (lat);
 }
 
 bool ProTunezFXToysProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
@@ -65,6 +65,7 @@ void ProTunezFXToysProcessor::pushParams (EffectId e)
 void ProTunezFXToysProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
     sr = sampleRate;
+    lat = latencyFor (sampleRate); // before anything is allocated
     for (int i = 0; i < kNumEffects; ++i)
         if (auto* e = engine ((EffectId) i))
         {
@@ -72,13 +73,14 @@ void ProTunezFXToysProcessor::prepareToPlay (double sampleRate, int samplesPerBl
             e->prepare (sampleRate, samplesPerBlock);
         }
     fader.prepare (sampleRate);
+    fader.setHold (lat);
     monoScratch.setSize (1, std::max (samplesPerBlock, 8192));
-    for (auto* d : { &dryDelay[0], &dryDelay[1], &comp[0], &comp[1] }) d->allocate (kLatency + 8);
+    for (auto* d : { &dryDelay[0], &dryDelay[1], &comp[0], &comp[1] }) d->allocate (lat + 8);
     bypassMix.prepare (sampleRate, 20.0f);
     bypassMix.snap (params::getb (apvts, "bypass") ? 1.0f : 0.0f);
     running.store ((int) getActiveEffect());
     pending = running.load();
-    setLatencySamples (kLatency);
+    setLatencySamples (lat);
 }
 
 void ProTunezFXToysProcessor::runEffect (EffectId e, float* l, float* r, int n)
@@ -157,8 +159,8 @@ void ProTunezFXToysProcessor::processChunk (float* l, float* r, int n)
     for (int i = 0; i < n; ++i)
     {
         dryDelay[0].push (l[i]); dryDelay[1].push (r[i]);
-        dryL[i] = dryDelay[0].read (kLatency + 1);
-        dryR[i] = dryDelay[1].read (kLatency + 1);
+        dryL[i] = dryDelay[0].read (lat + 1);
+        dryR[i] = dryDelay[1].read (lat + 1);
     }
 
     // Run the effect; if the menu changed, swap effects at the silent point of the crossfade.
@@ -176,9 +178,9 @@ void ProTunezFXToysProcessor::processChunk (float* l, float* r, int n)
     {
         if (m <= 0) return;
         runEffect (getRunningEffect(), cl, cr, m);
-        // Effects with less latency than kLatency are delayed so everything lines up.
+        // Effects with less latency than lat are delayed so everything lines up.
         auto* fx = engine (getRunningEffect());
-        const int extra = kLatency - (fx != nullptr ? fx->latency() : 0);
+        const int extra = lat - (fx != nullptr ? fx->latency() : 0);
         if (extra > 0)
             for (int i = 0; i < m; ++i)
             {

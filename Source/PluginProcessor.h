@@ -64,8 +64,10 @@ public:
     bool undoLast() override { return history.undo(); }
     bool canUndo() const override { return history.canUndo(); }
 
-    /** Every effect reports this latency, so switching never shifts the track in time. */
-    static constexpr int kLatency = ptfx::Oversampler4x::latency();
+    /** Every effect reports this latency, so switching never shifts the track in time.
+        It depends on the sample rate (Voice Morph looks 20 ms ahead) and is set in prepareToPlay. */
+    static int latencyFor (double sr) { return std::max (ptfx::Oversampler4x::latency(), ptfx::Morph::latencyFor (sr)); }
+    int getReportedLatency() const { return lat; }
 
     juce::AudioProcessorValueTreeState apvts;
     ptfx::PresetManager presets { apvts, [this] { return getActiveEffect(); }, ptfx::PresetManager::defaultUserRoot(),
@@ -92,6 +94,7 @@ private:
     std::atomic<bool> patternDirty { false };
     std::atomic<double> echoBpm { 120.0 };
     double sr = 44100.0;
+    int lat = latencyFor (44100.0);
     juce::AudioBuffer<float> monoScratch;
     static constexpr int kChunk = 2048;
     float gains[kChunk] {}, dryL[kChunk] {}, dryR[kChunk] {};

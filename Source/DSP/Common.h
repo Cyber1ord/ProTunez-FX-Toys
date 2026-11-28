@@ -196,11 +196,14 @@ private:
     int mask = 0, writePos = 0, filled = 0;
 };
 
-/** Click-free effect switching: fades down over 10 ms, signals the swap, fades back up. */
+/** Click-free effect switching: fades down over 10 ms, signals the swap, optionally holds silence
+    (the new effect's own latency is empty after a reset), then fades back up. */
 class Crossfader
 {
 public:
     void prepare (double sampleRate) { step = (float) (1.0 / (0.010 * sampleRate)); }
+    /** Samples of silence between the swap and the fade-in (0 = no hold). */
+    void setHold (int samples) { hold = std::max (0, samples); }
     void start() { phase = fadingOut; swapFlag = false; }
     /** Advance one sample. */
     void next()
@@ -209,7 +212,19 @@ public:
         if (phase == fadingOut)
         {
             g -= step;
-            if (g <= 0.0f) { g = 0.0f; phase = fadingIn; swapFlag = true; }
+            if (g <= 0.0f)
+            {
+                g = 0.0f;
+                phase = hold > 0 ? holding : fadingIn;
+                holdLeft = hold;
+                swapFlag = true;
+            }
+        }
+        else if (phase == holding)
+        {
+            if (holdLeft > 0) { --holdLeft; return; }
+            phase = fadingIn;
+            g += step;
         }
         else if (phase == fadingIn)
         {
@@ -222,8 +237,9 @@ public:
     bool active() const { return phase != idle; }
 
 private:
-    enum Phase { idle, fadingOut, fadingIn } phase = idle;
+    enum Phase { idle, fadingOut, holding, fadingIn } phase = idle;
     float g = 1.0f, step = 0.002f;
+    int hold = 0, holdLeft = 0;
     bool swapFlag = false;
 };
 

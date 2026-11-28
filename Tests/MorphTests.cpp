@@ -228,6 +228,67 @@ bool allFinite (const Stereo& s)
     return true;
 }
 
+/** Like vowel(), with phase-integrated f0 * 2^(depth * sin (2 pi rate t) / 1200) and an optional slow amplitude swing. */
+Stereo vibratoVowel (int n, float f0, double depthCents, double rateHz, double sr, double amDepth = 0.0, double amHz = 4.0)
+{
+    std::vector<double> a;
+    for (int k = 1; (double) k * f0 * 1.1 < 6000.0; ++k)
+    {
+        const double hz = (double) k * f0;
+        const double e1 = (hz - 700.0) / 150.0, e2 = (hz - 1200.0) / 200.0;
+        a.push_back (std::exp (-e1 * e1) + 0.6 * std::exp (-e2 * e2) + 0.05);
+    }
+    Stereo s (n);
+    double ph = 0.0, pk = 0.0;
+    for (int i = 0; i < n; ++i)
+    {
+        const double t = (double) i / sr;
+        double y = 0.0;
+        for (size_t k = 0; k < a.size(); ++k) y += a[k] * std::sin ((double) (k + 1) * ph);
+        s.l[(size_t) i] = (float) y;
+        pk = std::max (pk, std::fabs (y));
+        ph += kTwoPi * (double) f0 * std::pow (2.0, depthCents * std::sin (kTwoPi * rateHz * t) / 1200.0) / sr;
+    }
+    const double g = 0.3 / pk;
+    for (int i = 0; i < n; ++i)
+    {
+        const double am = 1.0 - amDepth * (0.5 - 0.5 * std::cos (kTwoPi * amHz * (double) i / sr));
+        s.l[(size_t) i] = (float) (s.l[(size_t) i] * g * am);
+        s.r[(size_t) i] = s.l[(size_t) i];
+    }
+    return s;
+}
+
+/** The lag in [lagLo, lagHi] maximising the normalised sum of a[i] * b[i - lag] over i in [from, to). */
+int xcorrLag (const std::vector<float>& a, const std::vector<float>& b, int lagLo, int lagHi, size_t from, size_t to)
+{
+    int best = lagLo;
+    double bestV = -1.0e30;
+    for (int lag = lagLo; lag <= lagHi; ++lag)
+    {
+        double ab = 0.0, aa = 0.0, bb = 0.0;
+        for (size_t i = from; i < to; ++i)
+        {
+            const double x = a[i], y = b[i - (size_t) lag];
+            ab += x * y; aa += x * x; bb += y * y;
+        }
+        const double v = ab / std::sqrt (aa * bb + 1.0e-30);
+        if (v > bestV) { bestV = v; best = lag; }
+    }
+    return best;
+}
+
+/** sqrt of the 50 Hz low-passed square of v. */
+std::vector<float> rmsEnvelope (const std::vector<float>& v, double sr)
+{
+    Biquad lp1, lp2;
+    lp1.set (Biquad::Type::lowPass, 50.0f, 0.707f, 0.0f, sr);
+    lp2.set (Biquad::Type::lowPass, 50.0f, 0.707f, 0.0f, sr);
+    std::vector<float> e (v.size());
+    for (size_t i = 0; i < v.size(); ++i) e[i] = std::sqrt (std::max (0.0f, lp2.process (lp1.process (v[i] * v[i]))));
+    return e;
+}
+
 Morph::Params morphP() { return Morph::Params {}; }
 
 Stereo through (Morph::Params p, Stereo in, double sr = kSr)
@@ -436,11 +497,27 @@ TEST_CASE ("Morph: MIDI notes play intervals in Transpose and set the note in Ro
     }
 }
 
-TEST_CASE ("Morph: Transpose 0 with Formant 0 is transparent")
+TEST_CASE ("Morph: latency is 20 ms of look-ahead plus the formant filter delay")
+{
+    REQUIRE (Morph::latencyFor (44100.0) == 1010);
+    REQUIRE (Morph::latencyFor (48000.0) == 1088);
+    REQUIRE (Morph::latencyFor (88200.0) == 2020);
+    REQUIRE (Morph::latencyFor (96000.0) == 2176);
+    REQUIRE (Morph::latencyFor (192000.0) == 4352);
+    for (double sr : { 44100.0, 48000.0, 96000.0 })
+    {
+        Morph m;
+        m.prepare (sr, kBlock);
+        REQUIRE (m.latency() == Morph::latencyFor (sr));
+    }
+}
+
+TEST_CASE ("Morph: Transpose 0 with Formant 0 is transparent, delayed by latency()")
 {
     for (double sr : { 44100.0, 48000.0, 96000.0 })
     {
         const int n = (int) sr;
+        const int lat = Morph::latencyFor (sr);
         auto in = vowel (n, 150.0f, sr);
         const auto tone = sineFs (n, 1000.0f, 0.1f, sr);
         for (int i = 0; i < n; ++i) in.l[(size_t) i] += tone.l[(size_t) i], in.r[(size_t) i] = in.l[(size_t) i];
@@ -448,13 +525,58 @@ TEST_CASE ("Morph: Transpose 0 with Formant 0 is transparent")
         OnePoleHP hp;
         hp.setCutoff (10.0f, sr);
         float worst = 0.0f;
-        for (int i = 0; i < n; ++i)
+        for (int i = 0; i + lat < n; ++i)
         {
             const float ref = hp.process (in.l[(size_t) i]);
-            worst = std::max ({ worst, std::fabs (out.l[(size_t) i] - ref), std::fabs (out.r[(size_t) i] - ref) });
+            worst = std::max ({ worst, std::fabs (out.l[(size_t) i + (size_t) lat] - ref), std::fabs (out.r[(size_t) i + (size_t) lat] - ref) });
         }
-        INFO ("sr " << sr << " worst " << worst);
+        INFO ("sr " << sr << " latency " << lat << " worst " << worst);
         REQUIRE (worst < 1e-6f);
+
+        Stereo imp (n);
+        imp.l[1000] = imp.r[1000] = 1.0f;
+        const auto io = through (morphP(), imp, sr);
+        size_t pkAt = 0;
+        for (size_t i = 0; i < io.l.size(); ++i) if (std::fabs (io.l[i]) > std::fabs (io.l[pkAt])) pkAt = i;
+        REQUIRE ((int) pkAt == 1000 + lat);
+    }
+}
+
+TEST_CASE ("Morph: with only Formant moved the wet lags the dry by latency() within 1 sample")
+{
+    for (double sr : { 44100.0, 48000.0, 96000.0 })
+    {
+        const int lat = Morph::latencyFor (sr);
+        const auto in = vibratoVowel ((int) (2.0 * sr), 150.0f, 30.0, 5.0, sr);
+        const int halfP = (int) (sr / 150.0 / 2.0);
+        for (float formant : { 1.0f, 3.0f })
+        {
+            auto p = morphP();
+            p.formant = formant;
+            const auto out = through (p, in, sr);
+            const int lag = xcorrLag (out.l, in.l, lat - halfP, lat + halfP, at (0.5, sr), at (1.5, sr));
+            INFO ("sr " << sr << " formant " << formant << " latency " << lat << " lag " << lag);
+            // Formant +1: exact. Formant +3 also reshapes the waveform, so until Task B centres marks on the glottal
+            // pulse the correlation peak moves by up to P/8 (measured 22 to 49 samples); Task B tightens it to +-1.
+            REQUIRE (std::abs (lag - lat) <= (formant < 2.0f ? 1 : halfP / 4));
+        }
+    }
+}
+
+TEST_CASE ("Morph: every pitch shift is centred on latency()")
+{
+    const auto in = vibratoVowel (96000, 150.0f, 30.0, 5.0, kSr, 0.9, 4.0);
+    const auto envIn = rmsEnvelope (in.l, kSr);
+    const int lat = Morph::latencyFor (kSr);
+    for (float semis : { 7.0f, -7.0f })
+    {
+        auto p = morphP();
+        p.pitch = semis;
+        const auto out = through (p, in);
+        const auto envOut = rmsEnvelope (out.l, kSr);
+        const int lag = xcorrLag (envOut, envIn, lat - 960, lat + 960, at (0.5), at (1.8));
+        INFO ("semis " << semis << " latency " << lat << " envelope lag " << lag);
+        REQUIRE (std::abs (lag - lat) <= 48);
     }
 }
 
@@ -473,9 +595,8 @@ TEST_CASE ("Morph: Drive adds tube harmonics and Drive 0 adds none")
     REQUIRE (std::fabs (dB) <= 6.0f);
 }
 
-TEST_CASE ("Morph: Mix 0 gives back the input exactly and the engine reports 0 latency")
+TEST_CASE ("Morph: Mix 0 gives back the input exactly, delayed by latency()")
 {
-    REQUIRE (Morph().latency() == 0);
     auto p = morphP();
     p.mix = 0.0f;
     p.pitch = 7.0f;
@@ -484,9 +605,14 @@ TEST_CASE ("Morph: Mix 0 gives back the input exactly and the engine reports 0 l
     p.drive = 1.0f;
     const auto in = vowel (48000, 150.0f, kSr);
     const auto out = through (p, in);
+    const size_t lat = (size_t) Morph::latencyFor (kSr);
+    REQUIRE (lat == 1088);
     float worst = 0.0f;
     for (size_t i = 0; i < in.l.size(); ++i)
-        worst = std::max ({ worst, std::fabs (out.l[i] - in.l[i]), std::fabs (out.r[i] - in.r[i]) });
+    {
+        const float ref = i < lat ? 0.0f : in.l[i - lat];
+        worst = std::max ({ worst, std::fabs (out.l[i] - ref), std::fabs (out.r[i] - ref) });
+    }
     REQUIRE (worst == 0.0f);
 }
 

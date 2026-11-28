@@ -1206,6 +1206,33 @@ TEST_CASE ("Crossfader: switching effects ramps smoothly, never jumps")
     REQUIRE_FALSE (x.active());
 }
 
+TEST_CASE ("Crossfader: a hold keeps the gain at 0 for exactly that many samples after the swap")
+{
+    Crossfader x;
+    x.prepare (kSr);
+    x.setHold (100);
+    x.start();
+    int swapIdx = -1;
+    float prev = 1.0f, maxStep = 0.0f;
+    std::vector<float> g;
+    for (int i = 0; i < 4000 && (x.active() || swapIdx < 0); ++i)
+    {
+        x.next();
+        if (x.swapNow() && swapIdx < 0) swapIdx = i;
+        g.push_back (x.gain());
+        if (swapIdx >= 0 && i > swapIdx) maxStep = std::max (maxStep, std::fabs (x.gain() - prev));
+        prev = x.gain();
+    }
+    REQUIRE (swapIdx >= 0);
+    REQUIRE (g[(size_t) swapIdx] == 0.0f);
+    int zeros = 0;
+    for (size_t i = (size_t) swapIdx + 1; i < g.size() && g[i] == 0.0f; ++i) ++zeros;
+    REQUIRE (zeros == 100);
+    REQUIRE (maxStep < 0.01f);
+    REQUIRE (x.gain() == Catch::Approx (1.0f));
+    REQUIRE_FALSE (x.active());
+}
+
 TEST_CASE ("Review fix: resetting a long delay line is instant and silences old sound")
 {
     DelayLine d;

@@ -73,6 +73,8 @@ public:
             unvoicedHops = 0;
             isVoiced = false;
             period = 0.0f;
+            conf = 0.0f;
+            hops = 0;
         }
 
         void push (float x)
@@ -87,12 +89,19 @@ public:
             if (++sinceHop >= kHop)
             {
                 sinceHop = 0;
+                ++hops;
                 analyse();
             }
         }
 
         bool voiced() const { return isVoiced; }
         float periodSamples() const { return period; }
+        /** 1 - the smallest normalised difference of the last hop (0..1); 0 when it was unvoiced. */
+        float confidence() const { return isVoiced ? conf : 0.0f; }
+        /** Number of analysis hops done since reset (a new result is ready when this changes). */
+        unsigned long hopCount() const { return hops; }
+        /** How far back (samples) the middle of the last analysis window lies. */
+        float windowCentreLag() const { return 0.5f * ((float) (kWin * D) + (isVoiced ? period : (float) (tauMax * D))); }
 
     private:
         static constexpr int kWin = 256, kHop = 64, kMaxTau = 256, kDecSize = 1024, kMaxRefineWin = 2048;
@@ -106,7 +115,8 @@ public:
         std::vector<float> full, scratch;
         size_t fullMask = 0, wp = 0, dp = 0;
         bool isVoiced = false;
-        float period = 0.0f;
+        float period = 0.0f, conf = 0.0f;
+        unsigned long hops = 0;
 
         void noteUnvoiced()
         {
@@ -157,6 +167,7 @@ public:
                 if (std::fabs (den) > 1.0e-12f) tauF += clampv (0.5f * (a - c) / den, -1.0f, 1.0f);
             }
             period = refine (tauF * (float) D);
+            conf = clampv (1.0f - cm[found], 0.0f, 1.0f);
             isVoiced = true;
             unvoicedHops = 0;
         }
@@ -212,7 +223,11 @@ public:
     void prepare (double sampleRate, int /*maxBlockSize*/) override
     {
         sr = sampleRate;
-        for (auto& h : hist) h.allocate ((int) (0.1 * sr) + 64);
+        lookahead = lookaheadFor (sr);
+        firDelay = fftSizeFor (sr) / 8;
+        for (auto& h : hist) h.allocate (lookahead + (int) (0.1 * sr) + 64);
+        for (auto& d : dryLine) d.allocate (lookahead + firDelay + 8);
+        for (auto& d : wetDelay) d.allocate (firDelay + 8);
         for (auto& f : dcIn) f.setCutoff (10.0f, sr);
         detHP.setCutoff (10.0f, sr);
         for (auto& t : tube)
@@ -246,6 +261,11 @@ public:
     void reset() override
     {
         for (auto& h : hist) h.reset();
+        for (auto& d : dryLine) d.reset();
+        for (auto& d : wetDelay) d.reset();
+        hopHead = hopCount = 0;
+        lastHops = 0;
+        lastS = -1.0e18;
         for (auto& f : dcIn) f.reset();
         detHP.reset();
         for (auto& t : tube) t.reset();
@@ -256,7 +276,8 @@ public:
         marks[0] = { 0.0, (float) (0.01 * sr) };
         markHead = 0;
         markCount = 1;
-        curP = (float) (0.01 * sr);
+        curP = synP = (float) (0.01 * sr);
+        ratioIsOne = true;
         driveSm.snap (p.drive);
         mixSm.snap (p.mix);
         snapPending = true;
@@ -284,27 +305,48 @@ public:
 
             // 2. DC removal, history, pitch detector (listens to the undriven input)
             const float vl = dcIn[0].process (ul), vr = dcIn[1].process (ur);
+            dryLine[0].push (xl); // raw input for Mix, delayed by latency() below
+            dryLine[1].push (xr);
             hist[0].push (vl);
             hist[1].push (vr);
             det.push (detHP.process (0.5f * (xl + xr)));
+            if (det.hopCount() != lastHops) { lastHops = det.hopCount(); recordHop(); }
 
             // 3. analysis marks, one every detected period
             while (now >= marks[markHead].pos + (double) curP) addMark (marks[markHead].pos + (double) curP, curP);
 
             // 4. synthesis: schedule grains at the output spacing
             const float f = std::exp2 (logFSm.next()), H = std::exp2 (logHSm.next());
-            const float L = curP / f;
-            for (int guard = 0; guard < 4 && now >= nextSynth - (double) L; ++guard)
+            const float L = synP / f;
+            const double tOut = now - (double) lookahead; // the output time being produced; its input time is the same number
+            if (ratioIsOne)
             {
-                spawn (nextSynth, L, f, H);
-                nextSynth += (double) H;
+                // Mark-locked synthesis: one grain per mark, centred on it, so the delay is exactly the look-ahead.
+                for (int guard = 0; guard < 4; ++guard)
+                {
+                    int idx = -1;
+                    for (int k = markCount - 1; k >= 0; --k)
+                    {
+                        const int j = (markHead - k + kMaxMarks) % kMaxMarks;
+                        if (marks[j].pos > lastS + 1.0e-6 && marks[j].pos >= tOut - (double) L) { idx = j; break; }
+                    }
+                    if (idx < 0 || tOut < marks[idx].pos - (double) L) break;
+                    spawn (marks[idx].pos, L, f, H, idx);
+                    nextSynth = std::max (nextSynth, marks[idx].pos + (double) H);
+                }
             }
+            else
+                for (int guard = 0; guard < 4 && tOut >= nextSynth - (double) L; ++guard)
+                {
+                    spawn (nextSynth, L, f, H, -1);
+                    nextSynth += (double) H;
+                }
 
             float accL = 0.0f, accR = 0.0f;
             for (int gi = 0; gi < numGrains;)
             {
                 const Grain& g = grains[gi];
-                const double dt = now - g.centreOut;
+                const double dt = tOut - g.centreOut;
                 const float u = (float) dt * g.invL;
                 if (u >= 1.0f) { grains[gi] = grains[--numGrains]; continue; }
                 if (u > -1.0f)
@@ -326,14 +368,29 @@ public:
             float m = mixSm.next();
             if (p.mix <= 0.0f && m < 1.0e-4f) { mixSm.snap (0.0f); m = 0.0f; }
 
-            const float wetL = idW * vl + (1.0f - idW) * accL, wetR = idW * vr + (1.0f - idW) * accR;
-            left[i] = xl + m * (wetL - xl);
-            right[i] = xr + m * (wetR - xr);
+            const float idL = hist[0].read (lookahead + 1), idR = hist[1].read (lookahead + 1);
+            wetDelay[0].push (idW * idL + (1.0f - idW) * accL);
+            wetDelay[1].push (idW * idR + (1.0f - idW) * accR);
+            const float wetL = wetDelay[0].read (firDelay + 1), wetR = wetDelay[1].read (firDelay + 1);
+            const float dryL = dryLine[0].read (lookahead + firDelay + 1), dryR = dryLine[1].read (lookahead + firDelay + 1);
+            left[i] = dryL + m * (wetL - dryL);
+            right[i] = dryR + m * (wetR - dryR);
             now += 1.0;
         }
     }
 
-    int latency() const override { return 0; }
+    /** PSOLA look-ahead: 20 ms. The wet path reads the voice this far in the past so grains can be centred on marks. */
+    static int lookaheadFor (double sr) { return (int) std::lround (0.020 * sr); }
+    /** Envelope FFT size: next power of two >= the look-ahead. */
+    static int fftSizeFor (double sr)
+    {
+        int n = 1;
+        while (n < lookaheadFor (sr)) n <<= 1;
+        return n;
+    }
+    /** Total delay of the wet and dry paths: look-ahead plus the formant filter's half length (FFT size / 8). */
+    static int latencyFor (double sr) { return lookaheadFor (sr) + fftSizeFor (sr) / 8; }
+    int latency() const override { return lookahead + firDelay; }
 
     void noteOn (int note)
     {
@@ -382,11 +439,13 @@ private:
     static constexpr int kMaxNotes = 16, kMaxMarks = 64;
 
     struct Mark { double pos; float P; };
+    struct Hop { double centre; float P, conf; bool voiced; };
     struct Grain { double centreOut, centreIn; float invL, f, g; };
 
     Params p;
-    double sr = 48000.0;
-    DelayLine hist[2];
+    double sr = 44100.0;
+    int lookahead = lookaheadFor (44100.0), firDelay = fftSizeFor (44100.0) / 8;
+    DelayLine hist[2], dryLine[2], wetDelay[2];
     OnePoleHP dcIn[2], detHP;
     TubeStage tube[2];
     float tubeNorm = 1.0f;
@@ -398,7 +457,13 @@ private:
     Grain grains[kMaxGrains];
     int numGrains = 0, dropped = 0, tick = 0;
     double now = 0.0, nextSynth = 0.0;
-    float curP = 480.0f;
+    float curP = 480.0f, synP = 480.0f;
+    bool ratioIsOne = true;
+    static constexpr int kHopRing = 64;
+    Hop hops[kHopRing];
+    int hopHead = 0, hopCount = 0;
+    unsigned long lastHops = 0;
+    double lastS = -1.0e18;
     bool firstParams = true, snapPending = true;
     int notes[kMaxNotes] {};
     int numNotes = 0;
@@ -420,16 +485,46 @@ private:
         markCount = std::min (markCount + 1, kMaxMarks);
     }
 
-    void spawn (double s, float L, float f, float H)
+    void recordHop()
     {
-        if (numGrains >= kMaxGrains) { ++dropped; return; }
-        // Latest mark whose whole read range is already recorded (every read delay >= 2 samples).
-        const double limit = std::min (now, s - (double) L * std::fabs (1.0 - (double) f) - 2.0);
-        int idx = (markHead - (markCount - 1) + kMaxMarks) % kMaxMarks; // oldest, used if none qualifies
-        for (int k = 0; k < markCount; ++k)
+        hopHead = (hopHead + 1) % kHopRing;
+        hops[hopHead] = { now - (double) det.windowCentreLag(), det.periodSamples(), det.confidence(), det.voiced() };
+        hopCount = std::min (hopCount + 1, kHopRing);
+    }
+
+    /** The detector result whose analysis window was centred nearest to input time t (null before the first hop). */
+    const Hop* hopNear (double t) const
+    {
+        const Hop* best = nullptr;
+        double bestD = 1.0e30;
+        for (int k = 0; k < hopCount; ++k)
         {
-            const int j = (markHead - k + kMaxMarks) % kMaxMarks;
-            if (marks[j].pos <= limit) { idx = j; break; }
+            const Hop& h = hops[(hopHead - k + kHopRing) % kHopRing];
+            const double d = std::fabs (h.centre - t);
+            if (d < bestD) { bestD = d; best = &h; }
+        }
+        return best;
+    }
+
+    /** Starts a grain centred on output time s. `lockedMark` >= 0 forces that mark (mark-locked synthesis); otherwise the mark
+        nearest s among those whose whole read range is already recorded, else the oldest. */
+    void spawn (double s, float L, float f, float H, int lockedMark)
+    {
+        lastS = s;
+        if (numGrains >= kMaxGrains) { ++dropped; return; }
+        int idx = lockedMark;
+        if (idx < 0)
+        {
+            const double limit = std::min (now, s + (double) lookahead - (double) L * std::fabs (1.0 - (double) f) - 2.0);
+            idx = (markHead - (markCount - 1) + kMaxMarks) % kMaxMarks; // oldest, used if none qualifies
+            double bestD = 1.0e30;
+            for (int k = 0; k < markCount; ++k)
+            {
+                const int j = (markHead - k + kMaxMarks) % kMaxMarks;
+                if (marks[j].pos > limit) continue;
+                const double d = std::fabs (marks[j].pos - s);
+                if (d < bestD) { bestD = d; idx = j; }
+            }
         }
         const Mark& a = marks[idx];
         grains[numGrains++] = { s, a.pos, 1.0f / L, f, std::min (1.0f, f * H / std::max (1.0f, a.P)) };
@@ -439,9 +534,16 @@ private:
     void updateTargets()
     {
         const float minP = (float) (sr / 1100.0), maxP = (float) (sr / 55.0);
-        const bool voiced = det.voiced();
-        const float P = voiced ? clampv (det.periodSamples(), minP, maxP) : (float) (0.01 * sr);
-        curP = P;
+        // Marks follow the newest detector result; synthesis follows the result for the input time it is producing now.
+        curP = det.voiced() ? clampv (det.periodSamples(), minP, maxP) : (float) (0.01 * sr);
+        bool voiced = det.voiced();
+        float P = curP;
+        if (const Hop* h = hopNear (now - (double) lookahead))
+        {
+            voiced = h->voiced;
+            P = voiced ? clampv (h->P, minP, maxP) : (float) (0.01 * sr);
+        }
+        synP = P;
 
         const int note = currentNote();
         const bool useMidi = p.midi && note >= 0;
@@ -465,6 +567,7 @@ private:
             ratio = P * hz / (float) sr;
         }
         ratio = clampv (ratio, 1.0f / kMaxRatio, kMaxRatio);
+        ratioIsOne = std::fabs (ratio - 1.0f) < 1.0e-6f;
 
         const float formantEff = p.link ? 12.0f * std::log2 (ratio) : p.formant;
         const float f = p.link ? clampv (std::exp2 (formantEff / 12.0f), 0.25f, 4.0f) : clampv (std::exp2 (formantEff / 12.0f), 0.5f, 2.0f);

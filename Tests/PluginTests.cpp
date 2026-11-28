@@ -122,7 +122,7 @@ struct Proc
 {
     juce::ScopedJuceInitialiser_GUI gui;
     ProTunezFXToysProcessor p;
-    Proc() { p.setPlayConfigDetails (2, 2, 48000.0, 512); p.prepareToPlay (48000.0, 512); }
+    explicit Proc (double sr = 48000.0) { p.setPlayConfigDetails (2, 2, sr, 512); p.prepareToPlay (sr, 512); }
     void set (const char* id, float v) { auto* q = p.apvts.getParameter (id); q->setValueNotifyingHost (q->convertTo0to1 (v)); }
     float get (const char* id) { auto* q = p.apvts.getParameter (id); return q->convertFrom0to1 (q->getValue()); }
     juce::AudioBuffer<float> run (juce::AudioBuffer<float> buf)
@@ -154,7 +154,7 @@ struct Proc
 
 int impulseArrival (Proc& pr)
 {
-    juce::AudioBuffer<float> b (2, 4096);
+    juce::AudioBuffer<float> b (2, 8192);
     b.clear();
     b.setSample (0, 0, 1.0f); b.setSample (1, 0, 1.0f);
     auto out = pr.run (b);
@@ -169,13 +169,32 @@ TEST_CASE ("Review fix: reported latency never changes and every effect lines up
     Proc pr;
     pr.set ("heat_mix", 0.0f); pr.set ("echo_mix", 0.0f); pr.set ("plate_mix", 0.0f); pr.set ("morph_mix", 0.0f);
     const int lat = pr.p.getLatencySamples();
-    REQUIRE (lat == ptfx::Oversampler4x::latency());
-    for (int e : { 0, 1, 2, 3 })
+    REQUIRE (lat == ProTunezFXToysProcessor::latencyFor (48000.0));
+    REQUIRE (lat == 1088);
+    for (int e : { 0, 1, 2, 3, 4 }) // 4 = Wider, not built yet
     {
         pr.set ("effect", (float) e);
         pr.silence (48000);
         REQUIRE (pr.p.getLatencySamples() == lat);
         REQUIRE (impulseArrival (pr) == lat);
+    }
+}
+
+TEST_CASE ("Latency follows the sample rate and stays put when switching effects")
+{
+    for (auto [sr, want] : { std::pair<double, int> { 44100.0, 1010 }, { 96000.0, 2176 } })
+    {
+        Proc pr (sr);
+        pr.set ("heat_mix", 0.0f); pr.set ("echo_mix", 0.0f); pr.set ("plate_mix", 0.0f); pr.set ("morph_mix", 0.0f);
+        REQUIRE (pr.p.getLatencySamples() == want);
+        for (int e : { 0, 1, 2, 3 })
+        {
+            pr.set ("effect", (float) e);
+            pr.silence ((int) sr);
+            INFO ("sr " << sr << " effect " << e);
+            REQUIRE (pr.p.getLatencySamples() == want);
+            REQUIRE (impulseArrival (pr) == want);
+        }
     }
 }
 
@@ -295,7 +314,7 @@ TEST_CASE ("Voice Morph: parameters reach the engine")
     REQUIRE (ptfx::isBuilt (EffectId::morph));
 }
 
-TEST_CASE ("Voice Morph: latency stays 36 and the effect lines up with it")
+TEST_CASE ("Voice Morph: latency is 1088 at 48 kHz and the effect lines up with it")
 {
     Proc pr;
     pr.set ("effect", 3.0f);
@@ -304,9 +323,42 @@ TEST_CASE ("Voice Morph: latency stays 36 and the effect lines up with it")
         if (pass == 0) pr.set ("morph_mix", 0.0f); // Mix 0
         else pr.set ("morph_mix", 100.0f);          // all defaults = identity path
         pr.silence (48000);
-        REQUIRE (pr.p.getLatencySamples() == ptfx::Oversampler4x::latency());
+        REQUIRE (pr.p.getLatencySamples() == 1088);
         REQUIRE (impulseArrival (pr) == pr.p.getLatencySamples());
     }
+}
+
+TEST_CASE ("Switching effects holds silence through the latency, then fades in without a click")
+{
+    Proc pr;
+    pr.set ("effect", 0.0f);
+    pr.set ("morph_mix", 100.0f);
+    auto in = sineBuffer (48000.0, 220.0f, 0.3f, 96000);
+    const int lat = pr.p.getLatencySamples();
+    const int switchAt = 24000;
+    juce::AudioBuffer<float> out (2, 96000);
+    juce::MidiBuffer midi;
+    for (int i = 0; i < 96000; i += 512)
+    {
+        const int n = std::min (512, 96000 - i);
+        if (i <= switchAt && switchAt < i + 512) pr.set ("effect", 3.0f);
+        juce::AudioBuffer<float> sub (in.getArrayOfWritePointers(), 2, i, n);
+        pr.p.processBlock (sub, midi);
+    }
+    out = in;
+    int swap = -1;
+    for (int i = switchAt; i < 96000 && swap < 0; ++i) if (out.getSample (0, i) == 0.0f) swap = i;
+    REQUIRE (swap > 0);
+    for (int i = swap; i <= swap + lat; ++i) REQUIRE (std::fabs (out.getSample (0, i)) < 1e-4f);
+    const auto src = sineBuffer (48000.0, 220.0f, 0.3f, 96000);
+    float stepIn = 0.0f, stepOut = 0.0f;
+    for (int i = 12001; i < 96000; ++i)
+    {
+        stepIn = std::max (stepIn, std::fabs (src.getSample (0, i) - src.getSample (0, i - 1)));
+        stepOut = std::max (stepOut, std::fabs (out.getSample (0, i) - out.getSample (0, i - 1)));
+    }
+    INFO ("swap " << swap << " step in " << stepIn << " out " << stepOut);
+    REQUIRE (stepOut < 2.0f * stepIn + 0.01f);
 }
 
 TEST_CASE ("Voice Morph: a MIDI note from the host sets the Robot pitch")

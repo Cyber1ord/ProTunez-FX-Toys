@@ -23,6 +23,10 @@ Every effect has a **Tweak** button for its hidden controls. Shift-drag a knob f
 right-click for the exact value. The header has presets (Church Vocal, Podcast Voice, Choir, Music, Creative + your own),
 Save, Revert, Undo, A/B compare, window Size and Bypass.
 
+**Latency:** every effect reports the same delay, about 22.7 ms (1088 samples at 48 kHz, 1010 at 44.1 kHz, 2176 at 96 kHz), so
+switching effects or Bypass never moves your track in time. It comes from Voice Morph's 20 ms look-ahead; the host compensates it.
+For live monitoring through the plug-in that delay is audible.
+
 Your presets are saved in **Music → ProTunez FX Toys → Presets**, rhythm patterns in **Music → ProTunez FX Toys → Patterns**.
 
 ## Install
