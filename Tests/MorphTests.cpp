@@ -1,5 +1,7 @@
 // Tests for the Voice Morph engine (pitch, formant, quantize, robot, drive, MIDI). No JUCE needed.
 #include "../Source/DSP/Analog.h"
+#include "../Source/DSP/Envelope.h"
+#include "../Source/DSP/Fft.h"
 #include "../Source/DSP/Morph.h"
 #include <algorithm>
 #include <catch2/catch_approx.hpp>
@@ -287,6 +289,84 @@ std::vector<float> rmsEnvelope (const std::vector<float>& v, double sr)
     std::vector<float> e (v.size());
     for (size_t i = 0; i < v.size(); ++i) e[i] = std::sqrt (std::max (0.0f, lp2.process (lp1.process (v[i] * v[i]))));
     return e;
+}
+
+
+/** Equal-amplitude cosine harmonics of f0 up to 0.45 sr, peak 0.3: a flat-spectrum pulse train. */
+Stereo pulseTrain (int n, float f0, double sr)
+{
+    const int nh = (int) (0.45 * sr / f0);
+    Stereo s (n);
+    double pk = 0.0;
+    for (int i = 0; i < n; ++i)
+    {
+        double y = 0.0;
+        const double w = kTwoPi * (double) f0 / sr;
+        for (int k = 1; k <= nh; ++k) y += std::cos ((double) k * w * i);
+        s.l[(size_t) i] = (float) y;
+        pk = std::max (pk, std::fabs (y));
+    }
+    const float g = (float) (0.3 / pk);
+    for (int i = 0; i < n; ++i) s.l[(size_t) i] *= g, s.r[(size_t) i] = s.l[(size_t) i];
+    return s;
+}
+
+/** Max |normalised autocorrelation| of v[from, to) over lags lagLo..lagHi. */
+float autocorrMax (const std::vector<float>& v, size_t from, size_t to, int lagLo, int lagHi)
+{
+    double e = 0.0;
+    for (size_t i = from; i < to; ++i) e += (double) v[i] * v[i];
+    float best = 0.0f;
+    for (int lag = lagLo; lag <= lagHi; ++lag)
+    {
+        double a = 0.0;
+        for (size_t i = from; i + (size_t) lag < to; ++i) a += (double) v[i] * v[i + (size_t) lag];
+        best = std::max (best, (float) std::fabs (a / (e + 1.0e-30)));
+    }
+    return best;
+}
+
+/** Formant position of a harmonic signal: amplitudes A_k at k f0 (Goertzel, Hann frames of 4096, tiny detune search),
+    smoothed S(f) = sum A_k^2 exp (-((f - k f0) / 120)^2) on a 1 Hz grid 300..1600 Hz, returns the argmax. */
+float envelopePeakHz (const std::vector<float>& v, float f0, size_t from, size_t to, double sr)
+{
+    constexpr int frame = 4096;
+    const int nh = (int) (2400.0 / f0);
+    std::vector<double> e ((size_t) nh + 1, 0.0);
+    for (size_t s = from; s + frame <= to; s += frame)
+        for (int k = 1; k <= nh; ++k)
+        {
+            double best = 0.0;
+            for (double detune : { 0.994, 0.997, 1.0, 1.003, 1.006 })
+            {
+                const double w = kTwoPi * (double) k * f0 * detune / sr;
+                double re = 0.0, im = 0.0, cr = 1.0, ci = 0.0;
+                const double c_ = std::cos (w), s_ = std::sin (w);
+                for (int n = 0; n < frame; ++n)
+                {
+                    const double x = (0.5 - 0.5 * std::cos (kTwoPi * n / frame)) * (double) v[s + (size_t) n];
+                    re += x * cr;
+                    im -= x * ci;
+                    const double nr = cr * c_ - ci * s_;
+                    ci = cr * s_ + ci * c_;
+                    cr = nr;
+                }
+                best = std::max (best, re * re + im * im);
+            }
+            e[(size_t) k] += best;
+        }
+    double bestS = -1.0, bestF = 300.0;
+    for (int f = 300; f <= 1600; ++f)
+    {
+        double sum = 0.0;
+        for (int k = 1; k <= nh; ++k)
+        {
+            const double d = ((double) f - (double) k * f0) / 120.0;
+            sum += e[(size_t) k] * std::exp (-d * d);
+        }
+        if (sum > bestS) { bestS = sum; bestF = f; }
+    }
+    return (float) bestF;
 }
 
 Morph::Params morphP() { return Morph::Params {}; }
@@ -577,6 +657,195 @@ TEST_CASE ("Morph: every pitch shift is centred on latency()")
         const int lag = xcorrLag (envOut, envIn, lat - 960, lat + 960, at (0.5), at (1.8));
         INFO ("semis " << semis << " latency " << lat << " envelope lag " << lag);
         REQUIRE (std::abs (lag - lat) <= 48);
+    }
+}
+
+
+TEST_CASE ("Fft: forward then inverse gives the input back and a bin-centred sine lands in its bin")
+{
+    for (int n : { 64, 1024, 4096 })
+    {
+        Fft fft;
+        fft.prepare (n);
+        REQUIRE (fft.size() == n);
+        std::vector<float> re ((size_t) n), im ((size_t) n, 0.0f), ref;
+        unsigned seed = 12345u;
+        for (auto& x : re) { seed = seed * 1664525u + 1013904223u; x = (float) (seed >> 8) / (float) (1 << 24) * 2.0f - 1.0f; }
+        ref = re;
+        fft.forward (re.data(), im.data());
+        fft.inverse (re.data(), im.data());
+        float worst = 0.0f;
+        for (int i = 0; i < n; ++i) worst = std::max ({ worst, std::fabs (re[(size_t) i] - ref[(size_t) i]), std::fabs (im[(size_t) i]) });
+        INFO ("n " << n << " round trip worst " << worst);
+        REQUIRE (worst < 1e-5f);
+    }
+    Fft fft;
+    fft.prepare (1024);
+    std::vector<float> re (1024), im (1024, 0.0f);
+    for (int i = 0; i < 1024; ++i) re[(size_t) i] = (float) std::sin (kTwoPi * 37.0 * i / 1024.0);
+    fft.forward (re.data(), im.data());
+    int best = 0;
+    float bestMag = 0.0f;
+    for (int k = 0; k < 512; ++k)
+    {
+        const float m = std::hypot (re[(size_t) k], im[(size_t) k]);
+        if (m > bestMag) { bestMag = m; best = k; }
+    }
+    REQUIRE (best == 37);
+    REQUIRE (bestMag >= 0.49f * 1024.0f);
+}
+
+namespace
+{
+/** Hann-windowed log|X| of a frame by the Fft class: the same quantity SpectralEnvelope estimates the envelope of. */
+std::vector<float> logSpectrum (const float* frame, int n)
+{
+    Fft fft;
+    fft.prepare (n);
+    std::vector<float> re ((size_t) n), im ((size_t) n, 0.0f), out ((size_t) n / 2 + 1);
+    for (int i = 0; i < n; ++i) re[(size_t) i] = frame[i] * (0.5f - 0.5f * (float) std::cos (kTwoPi * i / n));
+    fft.forward (re.data(), im.data());
+    for (int k = 0; k <= n / 2; ++k) out[(size_t) k] = 0.5f * std::log (std::max (re[(size_t) k] * re[(size_t) k] + im[(size_t) k] * im[(size_t) k], 1.0e-12f));
+    return out;
+}
+} // namespace
+
+TEST_CASE ("SpectralEnvelope: the true envelope of a voice-like frame peaks at its formant and rides on the harmonics")
+{
+    constexpr int N = 1024;
+    for (float f0 : { 100.0f, 150.0f, 250.0f })
+    {
+        const auto v = vowel (4096, f0, kSr);
+        SpectralEnvelope env;
+        env.prepare (N, kSr);
+        const float* frame = v.l.data() + 2048;
+        env.analyse (frame, (float) (kSr / f0));
+        const float peak = env.peakHz (300.0f, 1000.0f);
+        INFO ("f0 " << f0 << " peak " << peak);
+        REQUIRE (peak == Approx (700.0f).epsilon (0.05));
+        const auto logX = logSpectrum (frame, N);
+        const float binHz = (float) (kSr / N);
+        float worst = 0.0f;
+        for (int k = 1; (double) k * f0 < 2000.0; ++k)
+        {
+            if ((double) k * f0 < 300.0) continue;
+            const int c = (int) std::lround ((double) k * f0 / binHz);
+            int bb = c;
+            for (int b = c - 1; b <= c + 1; ++b) if (logX[(size_t) b] > logX[(size_t) bb]) bb = b;
+            worst = std::max (worst, std::fabs (env.logMagAtBin ((float) bb) - logX[(size_t) bb]));
+        }
+        INFO ("worst harmonic deviation (nepers) " << worst);
+        REQUIRE (worst < std::log (std::pow (10.0f, 3.0f / 20.0f)));
+    }
+}
+
+TEST_CASE ("FormantFilter at ratio 1 is an exact delay of M samples")
+{
+    constexpr int N = 1024;
+    const auto v = vowel (4096, 150.0f, kSr);
+    SpectralEnvelope env;
+    env.prepare (N, kSr);
+    env.analyse (v.l.data() + 2048, (float) (kSr / 150.0));
+    FormantFilter ff;
+    ff.prepare (kSr, N);
+    const int M = N / 8;
+    REQUIRE (ff.latency() == M);
+    auto impulseResponse = [&] (float alpha)
+    {
+        ff.reset();
+        ff.design (env, alpha);
+        ff.snap();
+        std::vector<float> h ((size_t) (2 * M + 1));
+        for (size_t i = 0; i < h.size(); ++i) { ff.tick(); h[i] = ff.process (0, i == 0 ? 1.0f : 0.0f); }
+        return h;
+    };
+    auto h = impulseResponse (1.0f);
+    for (int i = 0; i < 2 * M + 1; ++i) REQUIRE (h[(size_t) i] == (i == M ? 1.0f : 0.0f));
+
+    h = impulseResponse (1.5f);
+    float offDelta = 0.0f, asym = 0.0f;
+    for (int i = 0; i <= 2 * M; ++i)
+    {
+        if (i != M) offDelta = std::max (offDelta, std::fabs (h[(size_t) i]));
+        asym = std::max (asym, std::fabs (h[(size_t) i] - h[(size_t) (2 * M - i)]));
+    }
+    // power-weighted fit of E |H| to the shifted envelope E (f / 1.5)
+    Fft fft;
+    fft.prepare (N);
+    std::vector<float> re ((size_t) N, 0.0f), im ((size_t) N, 0.0f);
+    for (int i = 0; i <= 2 * M; ++i) re[(size_t) i] = h[(size_t) i];
+    fft.forward (re.data(), im.data());
+    double errP = 0.0, refP = 0.0;
+    for (int k = 0; k <= N / 2; ++k)
+    {
+        const double got = std::exp (env.logMagAtBin ((float) k)) * std::hypot (re[(size_t) k], im[(size_t) k]);
+        const double want = std::exp (env.logMagAtBin ((float) k / 1.5f));
+        errP += (got - want) * (got - want);
+        refP += want * want;
+    }
+    INFO ("largest off-centre tap " << offDelta << " asymmetry " << asym << " relative fit error power " << errP / refP);
+    REQUIRE (offDelta > 0.01f);        // a real filter, not a delta
+    REQUIRE (asym < 1e-6f);            // linear phase
+    REQUIRE (errP / refP < 0.1);       // output envelope within 10 % power of the shifted one
+}
+
+TEST_CASE ("Morph: Formant shifts the envelope peak by the expected ratio and keeps pitch within 0.5 %")
+{
+    const auto in = vowel (96000, 100.0f, kSr);
+    const int lat = Morph::latencyFor (kSr);
+    const float peakIn = envelopePeakHz (in.l, 100.0f, at (0.5), at (1.5), kSr);
+    for (float st : { 3.0f, -3.0f, 6.0f, -6.0f })
+    {
+        auto p = morphP();
+        p.formant = st;
+        const auto out = through (p, in);
+        const float peakOut = envelopePeakHz (out.l, 100.0f, at (0.5) + (size_t) lat, at (1.5) + (size_t) lat, kSr);
+        const float f0 = yinHz (out.l, at (0.5), at (1.5), kSr);
+        INFO ("formant " << st << " in peak " << peakIn << " out peak " << peakOut << " f0 " << f0);
+        CHECK (peakOut == Approx (peakIn * std::pow (2.0f, st / 12.0f)).epsilon (0.04));
+        CHECK (f0 == Approx (100.0f).epsilon (0.005));
+    }
+    auto p = morphP();
+    p.pitch = 7.0f;
+    p.formant = 3.0f;
+    const auto out = through (p, in);
+    const float f0 = 100.0f * std::pow (2.0f, 7.0f / 12.0f);
+    const float peakOut = envelopePeakHz (out.l, f0, at (0.5) + (size_t) lat, at (1.5) + (size_t) lat, kSr);
+    const float yin = yinHz (out.l, at (0.5), at (1.5), kSr);
+    INFO ("combined: peak " << peakOut << " expected " << peakIn * std::pow (2.0f, 3.0f / 12.0f) << " f0 " << yin);
+    CHECK (yin == Approx (f0).epsilon (0.005));
+    CHECK (peakOut == Approx (peakIn * std::pow (2.0f, 3.0f / 12.0f)).epsilon (0.04));
+}
+
+TEST_CASE ("Morph: unvoiced input does not warble when Formant moves")
+{
+    const auto in = whiteFs (96000, 0.3f, kSr);
+    const int lat = Morph::latencyFor (kSr);
+    for (float st : { 4.0f, -4.0f })
+    {
+        auto p = morphP();
+        p.formant = st;
+        const auto out = through (p, in);
+        const float ac = autocorrMax (out.l, at (0.5) + (size_t) lat, at (1.5) + (size_t) lat, 300, 960);
+        const float dB = gainToDb (rms (out.l, at (0.5) + (size_t) lat, at (1.5) + (size_t) lat) / rms (in.l, at (0.5), at (1.5)));
+        INFO ("formant " << st << " autocorr " << ac << " level dB " << dB);
+        REQUIRE (ac < 0.1f);
+        REQUIRE (std::fabs (dB) <= 3.0f);
+    }
+}
+
+TEST_CASE ("Morph: Formant on a flat-spectrum pulse train keeps the level within 1 dB")
+{
+    const auto in = pulseTrain (96000, 150.0f, kSr);
+    const int lat = Morph::latencyFor (kSr);
+    for (float st : { 12.0f, -12.0f })
+    {
+        auto p = morphP();
+        p.formant = st;
+        const auto out = through (p, in);
+        const float dB = gainToDb (rms (out.l, at (0.5) + (size_t) lat, at (1.5) + (size_t) lat) / rms (in.l, at (0.5), at (1.5)));
+        INFO ("formant " << st << " level change " << dB << " dB");
+        REQUIRE (std::fabs (dB) <= 1.0f);
     }
 }
 

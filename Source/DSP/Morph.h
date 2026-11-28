@@ -1,10 +1,13 @@
 // ProTunez FX Toys — Voice Morph engine (monophonic voice pitch / formant / quantize / robot).
 // Pure C++ (no JUCE). Pitch is changed by causal TD-PSOLA: 2-period Hann grains cut from the voice
-// and laid down again at the new spacing. Formants move by reading each grain faster or slower.
+// and laid down again at the new spacing. With Link off, Formant is a separate stage: the cepstral true envelope of the
+// voice (Envelope.h) is warped by 2^(Formant/12) and applied as a linear-phase FIR; with Link on, grains are read faster
+// or slower ("a sample speeding up").
 #pragma once
 
 #include "Analog.h"
 #include "Common.h"
+#include "Envelope.h"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -224,10 +227,13 @@ public:
     {
         sr = sampleRate;
         lookahead = lookaheadFor (sr);
-        firDelay = fftSizeFor (sr) / 8;
+        envN = fftSizeFor (sr);
+        firDelay = envN / 8;
+        env.prepare (envN, sr);
+        fir.prepare (sr, envN);
+        frame.assign ((size_t) envN, 0.0f);
         for (auto& h : hist) h.allocate (lookahead + (int) (0.1 * sr) + 64);
         for (auto& d : dryLine) d.allocate (lookahead + firDelay + 8);
-        for (auto& d : wetDelay) d.allocate (firDelay + 8);
         for (auto& f : dcIn) f.setCutoff (10.0f, sr);
         detHP.setCutoff (10.0f, sr);
         for (auto& t : tube)
@@ -249,6 +255,7 @@ public:
         idSm.prepare (sr, 30.0f);
         logHSm.prepare (sr, 5.0f);
         logFSm.prepare (sr, 20.0f);
+        logASm.prepare (sr, 20.0f);
 
         for (int i = 0; i <= 1024; ++i) hann[(size_t) i] = 0.5f * (1.0f + std::cos (kPi * ((float) i / 512.0f - 1.0f)));
         det.prepare (sr);
@@ -262,7 +269,8 @@ public:
     {
         for (auto& h : hist) h.reset();
         for (auto& d : dryLine) d.reset();
-        for (auto& d : wetDelay) d.reset();
+        fir.reset();
+        sinceDesign = 0;
         hopHead = hopCount = 0;
         lastHops = 0;
         lastS = -1.0e18;
@@ -369,9 +377,13 @@ public:
             if (p.mix <= 0.0f && m < 1.0e-4f) { mixSm.snap (0.0f); m = 0.0f; }
 
             const float idL = hist[0].read (lookahead + 1), idR = hist[1].read (lookahead + 1);
-            wetDelay[0].push (idW * idL + (1.0f - idW) * accL);
-            wetDelay[1].push (idW * idR + (1.0f - idW) * accR);
-            const float wetL = wetDelay[0].read (firDelay + 1), wetR = wetDelay[1].read (firDelay + 1);
+            // 6. formant stage: the envelope filter (an exact delay of firDelay samples when Formant is 0)
+            const float alpha = std::exp2 (logASm.next());
+            if (std::fabs (logASm.get() - logASm.getTarget()) < 1.0e-4f) logASm.snap (logASm.getTarget());
+            if (++sinceDesign >= envN / 4) { sinceDesign = 0; designFormant (alpha); }
+            fir.tick();
+            const float wetL = fir.process (0, idW * idL + (1.0f - idW) * accL);
+            const float wetR = fir.process (1, idW * idR + (1.0f - idW) * accR);
             const float dryL = dryLine[0].read (lookahead + firDelay + 1), dryR = dryLine[1].read (lookahead + firDelay + 1);
             left[i] = dryL + m * (wetL - dryL);
             right[i] = dryR + m * (wetR - dryR);
@@ -445,12 +457,16 @@ private:
     Params p;
     double sr = 44100.0;
     int lookahead = lookaheadFor (44100.0), firDelay = fftSizeFor (44100.0) / 8;
-    DelayLine hist[2], dryLine[2], wetDelay[2];
+    DelayLine hist[2], dryLine[2];
+    SpectralEnvelope env;
+    FormantFilter fir;
+    std::vector<float> frame;
+    int envN = fftSizeFor (44100.0), sinceDesign = 0;
     OnePoleHP dcIn[2], detHP;
     TubeStage tube[2];
     float tubeNorm = 1.0f;
     PitchDetector det;
-    Smoothed driveSm, mixSm, idSm, logHSm, logFSm;
+    Smoothed driveSm, mixSm, idSm, logHSm, logFSm, logASm;
     std::vector<float> hann = std::vector<float> (1025, 0.0f);
     Mark marks[kMaxMarks];
     int markHead = 0, markCount = 0;
@@ -530,6 +546,28 @@ private:
         grains[numGrains++] = { s, a.pos, 1.0f / L, f, std::min (1.0f, f * H / std::max (1.0f, a.P)) };
     }
 
+    /** Once per hop: envelope of the mono voice centred on the input time being filtered (now - look-ahead), then the next
+        filter set. Skipped (exact delay) when alpha is 1 or the frame is silent. */
+    void designFormant (float alpha)
+    {
+        if (std::fabs (alpha - 1.0f) < 1.0e-4f) { fir.design (env, 1.0f); return; }
+        // frame sample i sits at input time (now - lookahead) - envN / 2 + i; envN / 2 <= lookahead keeps it inside hist
+        float peakAbs = 0.0f;
+        for (int i = 0; i < envN; ++i)
+        {
+            const int delay = lookahead + envN / 2 - i + 1;
+            const float v = 0.5f * (hist[0].read (delay) + hist[1].read (delay));
+            frame[(size_t) i] = v;
+            peakAbs = std::max (peakAbs, std::fabs (v));
+        }
+        if (peakAbs < 1.0e-6f) { fir.design (env, 1.0f); return; }
+        float period = 0.0f;
+        if (const Hop* h = hopNear (now - (double) lookahead))
+            if (h->voiced) period = clampv (h->P, (float) (sr / 1100.0), (float) (sr / 55.0));
+        env.analyse (frame.data(), period);
+        fir.design (env, alpha);
+    }
+
     /** Works out the output period (spacing of grains) and read speed from the voice and the settings. */
     void updateTargets()
     {
@@ -570,16 +608,21 @@ private:
         ratioIsOne = std::fabs (ratio - 1.0f) < 1.0e-6f;
 
         const float formantEff = p.link ? 12.0f * std::log2 (ratio) : p.formant;
-        const float f = p.link ? clampv (std::exp2 (formantEff / 12.0f), 0.25f, 4.0f) : clampv (std::exp2 (formantEff / 12.0f), 0.5f, 2.0f);
-        const bool identity = p.mode == Mode::transpose && std::fabs (semis) < 0.005f && std::fabs (formantEff) < 0.005f;
+        // Link on: grains are read at the pitch ratio. Link off: grains keep the envelope (f = 1) and the envelope stage moves it.
+        const float f = p.link ? clampv (std::exp2 (formantEff / 12.0f), 0.25f, 4.0f) : 1.0f;
+        const float alpha = p.link ? 1.0f : clampv (std::exp2 (p.formant / 12.0f), 0.5f, 2.0f);
+        // Formant alone no longer leaves the identity path: the envelope stage does it (Ruling A2).
+        const bool identity = p.mode == Mode::transpose && std::fabs (semis) < 0.005f;
 
         logHSm.setTarget (std::log2 (P / ratio));
         logFSm.setTarget (std::log2 (f));
+        logASm.setTarget (std::log2 (alpha));
         idSm.setTarget (identity ? 1.0f : 0.0f);
         if (snapPending)
         {
             logHSm.snap (logHSm.getTarget());
             logFSm.snap (logFSm.getTarget());
+            logASm.snap (logASm.getTarget());
             idSm.snap (idSm.getTarget());
             snapPending = false;
         }
