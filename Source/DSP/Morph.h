@@ -1,6 +1,7 @@
 // ProTunez FX Toys — Voice Morph engine (monophonic voice pitch / formant / quantize / robot).
 // Pure C++ (no JUCE). Pitch is changed by causal TD-PSOLA: 2-period Hann grains cut from the voice
-// and laid down again at the new spacing. With Link off, Formant is a separate stage: the cepstral true envelope of the
+// and laid down again at the new spacing. Analysis marks are aligned by waveform similarity (the cross-correlation idea of
+// WSOLA, Verhelst and Roelands 1993); unvoiced sounds and attacks bypass PSOLA to the delayed input. With Link off, Formant is a separate stage: the cepstral true envelope of the
 // voice (Envelope.h) is warped by 2^(Formant/12) and applied as a linear-phase FIR; with Link on, grains are read faster
 // or slower ("a sample speeding up").
 #pragma once
@@ -208,6 +209,88 @@ public:
         }
     };
 
+    /** Onset detector: high-frequency-content energy (first difference squared) over 1 ms, compared with its own peak over
+        the 2 to 25 ms before (Masri). A 20 ms mean instead of that peak fires on every sharp glottal pulse of a low voice
+        (measured: 24 false onsets in 0.8 s at 60 Hz), the peak does not. Public so it can be tested alone. */
+    class TransientDetector
+    {
+    public:
+        void prepare (double sampleRate)
+        {
+            aFast = 1.0f - (float) std::exp (-1.0 / (0.001 * sampleRate));
+            binLen = std::max (1, (int) std::lround (0.001 * sampleRate));
+            refractory = (int) std::lround (0.030 * sampleRate);
+            reset();
+        }
+        void reset()
+        {
+            prev = fast = ref = binMax = 0.0f;
+            std::fill (std::begin (bins), std::end (bins), 0.0f);
+            binPos = 0;
+            binHead = 0;
+            cool = 0;
+        }
+        /** True on the sample an onset is detected (energy ratio > 4 = 12 dB, refractory 30 ms). */
+        bool push (float x)
+        {
+            const float d = x - prev;
+            prev = x;
+            fast = undenorm (fast + aFast * (d * d - fast));
+            binMax = std::max (binMax, fast);
+            if (++binPos >= binLen)
+            {
+                binPos = 0;
+                bins[binHead] = binMax;
+                binMax = 0.0f;
+                binHead = (binHead + 1) % kBins;
+                float m = 0.0f; // the two newest bins are left out: the rise of the onset itself must not raise the reference
+                for (int k = 2; k < kBins; ++k) m = std::max (m, bins[(binHead - 1 - k + 2 * kBins) % kBins]);
+                ref = m;
+            }
+            if (cool > 0) { --cool; return false; }
+            if (fast > 4.0f * ref && fast > 1.0e-8f) { cool = refractory; return true; }
+            return false;
+        }
+
+    private:
+        static constexpr int kBins = 25;
+        float aFast = 0.02f, prev = 0.0f, fast = 0.0f, ref = 0.0f, binMax = 0.0f, bins[kBins] {};
+        int binLen = 48, binPos = 0, binHead = 0, refractory = 1440, cool = 0;
+    };
+
+    /** Tracks the voice period over detector hops: median of the last 3 voiced hops; a value within 6 % of 2x or 0.5x the
+        tracked period is ignored unless it repeats for 3 hops (de Cheveigne and Kawahara's octave errors). */
+    class PeriodTracker
+    {
+    public:
+        void reset() { n = 0; tracked = 0.0f; octaveRun = 0; }
+        /** One detector result per hop; returns the tracked period (0 = unvoiced). */
+        float push (bool voiced, float rawPeriod)
+        {
+            if (! voiced || rawPeriod <= 0.0f) { reset(); return 0.0f; }
+            if (tracked > 0.0f && (std::fabs (rawPeriod / (2.0f * tracked) - 1.0f) < 0.06f || std::fabs (rawPeriod / (0.5f * tracked) - 1.0f) < 0.06f))
+            {
+                if (++octaveRun < 3) return tracked;
+                n = 0; // it repeated: believe it
+            }
+            octaveRun = 0;
+            if (n == 3) { v[0] = v[1]; v[1] = v[2]; v[2] = rawPeriod; }
+            else v[n++] = rawPeriod;
+            tracked = n < 3 ? rawPeriod : std::max (std::min (v[0], v[1]), std::min (std::max (v[0], v[1]), v[2]));
+            return tracked;
+        }
+        float period() const { return tracked; }
+
+    private:
+        float v[3] {}, tracked = 0.0f;
+        int n = 0, octaveRun = 0;
+    };
+
+    /** Current unvoiced/transient bypass weight 0..1 (1 = the wet path is the delayed input). */
+    float bypassWeight() const { return bLast; }
+    /** Voice period tracked over the detector hops, in samples (0 = unvoiced). */
+    float trackedPeriod() const { return tracker.period(); }
+
     void setParams (const Params& np)
     {
         p = np;
@@ -253,12 +336,23 @@ public:
         driveSm.prepare (sr, 20.0f);
         mixSm.prepare (sr, 20.0f);
         idSm.prepare (sr, 30.0f);
-        logHSm.prepare (sr, 5.0f);
+        logHSm.prepare (sr, 2.0f); // the period now comes from the marks, which lead the detector; a slower smoother lags vibrato
         logFSm.prepare (sr, 20.0f);
         logASm.prepare (sr, 20.0f);
 
         for (int i = 0; i <= 1024; ++i) hann[(size_t) i] = 0.5f * (1.0f + std::cos (kPi * ((float) i / 512.0f - 1.0f)));
         det.prepare (sr);
+        tdet.prepare (sr);
+        decD = std::max (1, (int) std::lround (sr / 12000.0));
+        const float fcd = 0.4f * (float) (sr / decD);
+        markLp[0].set (Biquad::Type::lowPass, fcd, 0.707f, 0.0f, sr);
+        markLp[1].set (Biquad::Type::lowPass, fcd, 0.707f, 0.0f, sr);
+        refSeg.assign ((size_t) (sr / 55.0) + 16, 0.0f);
+        bypSm.prepare (sr, 10.0f);
+        logPSm.prepare (sr, 5.0f);
+        riseLen = 0.002 * sr;
+        fallLen = 0.015 * sr;
+        holdLen = std::max (0.025 * sr, 1.5 * sr / 55.0 + 0.002 * sr);
         dropped = 0;
         firstParams = true;
         reset();
@@ -278,6 +372,13 @@ public:
         detHP.reset();
         for (auto& t : tube) t.reset();
         det.reset();
+        tdet.reset();
+        tracker.reset();
+        markLp[0].reset();
+        markLp[1].reset();
+        std::fill (std::begin (decRing), std::end (decRing), 0.0f);
+        numOnsets = 0;
+        bLast = 0.0f;
         numGrains = 0;
         now = 0.0;
         nextSynth = 0.0;
@@ -317,15 +418,23 @@ public:
             dryLine[1].push (xr);
             hist[0].push (vl);
             hist[1].push (vr);
-            det.push (detHP.process (0.5f * (xl + xr)));
+            const float dm = detHP.process (0.5f * (xl + xr));
+            det.push (dm);
             if (det.hopCount() != lastHops) { lastHops = det.hopCount(); recordHop(); }
+            if (tdet.push (dm) && p.mode != Mode::robot) addOnset (now); // Robot (a monotone) keeps only the voicing bypass
 
-            // 3. analysis marks, one every detected period
-            while (now >= marks[markHead].pos + (double) curP) addMark (marks[markHead].pos + (double) curP, curP);
+            // decimated, low-passed mono copy for the coarse mark search
+            {
+                const float lp = markLp[1].process (markLp[0].process (0.5f * (vl + vr)));
+                if (((long) now) % decD == 0) decRing[(size_t) ((((long) now) / decD) & (kDecSize - 1))] = lp;
+            }
+
+            // 3. analysis marks, one every tracked period, each moved to the best waveform match (voiced only)
+            updateMarks();
 
             // 4. synthesis: schedule grains at the output spacing
             const float f = std::exp2 (logFSm.next()), H = std::exp2 (logHSm.next());
-            const float L = synP / f;
+            const float L = std::exp2 (logPSm.next()) / f;
             const double tOut = now - (double) lookahead; // the output time being produced; its input time is the same number
             if (ratioIsOne)
             {
@@ -339,18 +448,18 @@ public:
                         if (marks[j].pos > lastS + 1.0e-6 && marks[j].pos >= tOut - (double) L) { idx = j; break; }
                     }
                     if (idx < 0 || tOut < marks[idx].pos - (double) L) break;
-                    spawn (marks[idx].pos, L, f, H, idx);
+                    spawn (marks[idx].pos, L, f, idx);
                     nextSynth = std::max (nextSynth, marks[idx].pos + (double) H);
                 }
             }
-            else
-                for (int guard = 0; guard < 4 && tOut >= nextSynth - (double) L; ++guard)
-                {
-                    spawn (nextSynth, L, f, H, -1);
-                    nextSynth += (double) H;
-                }
+            // also the fallback when a mark of a low voice is not ready in time: a grain from the nearest usable mark
+            for (int guard = 0; guard < 4 && tOut >= nextSynth - (double) L; ++guard)
+            {
+                spawn (nextSynth, L, f, -1);
+                nextSynth += (double) H;
+            }
 
-            float accL = 0.0f, accR = 0.0f;
+            float accL = 0.0f, accR = 0.0f, sumW = 0.0f;
             for (int gi = 0; gi < numGrains;)
             {
                 const Grain& g = grains[gi];
@@ -361,13 +470,16 @@ public:
                 {
                     const float pos = (u + 1.0f) * 512.0f;
                     const int k = (int) pos;
-                    const float w = (hann[(size_t) k] + (hann[(size_t) k + 1] - hann[(size_t) k]) * (pos - (float) k)) * g.g;
+                    const float w = hann[(size_t) k] + (hann[(size_t) k + 1] - hann[(size_t) k]) * (pos - (float) k);
                     const float delay = (float) (now - (g.centreIn + dt * (double) g.f) + 1.0);
                     accL += w * hist[0].readFrac (delay);
                     accR += w * hist[1].readFrac (delay);
+                    sumW += w;
                 }
                 ++gi;
             }
+            if (sumW > 1.0f) { const float inv = 1.0f / sumW; accL *= inv; accR *= inv; } // exact overlap normalisation, never a boost
+
 
             // 5. identity cross-fade and mix
             float idW = idSm.next();
@@ -382,8 +494,14 @@ public:
             if (std::fabs (logASm.get() - logASm.getTarget()) < 1.0e-4f) logASm.snap (logASm.getTarget());
             if (++sinceDesign >= envN / 4) { sinceDesign = 0; designFormant (alpha); }
             fir.tick();
-            const float wetL = fir.process (0, idW * idL + (1.0f - idW) * accL);
-            const float wetR = fir.process (1, idW * idR + (1.0f - idW) * accR);
+            // 6b. bypass: unvoiced and transient spans read the delayed input (the same delay as the identity path)
+            float bv = bypSm.next();
+            if (std::fabs (bv - bypSm.getTarget()) < 1.0e-5f) { bypSm.snap (bypSm.getTarget()); bv = bypSm.getTarget(); }
+            const float bt = p.mode == Mode::robot ? 0.0f : transientWeight (now - (double) lookahead);
+            bLast = std::max (bv, bt);
+            const float idEff = idW + (1.0f - idW) * bLast;
+            const float wetL = fir.process (0, idEff * idL + (1.0f - idEff) * accL);
+            const float wetR = fir.process (1, idEff * idR + (1.0f - idEff) * accR);
             const float dryL = dryLine[0].read (lookahead + firDelay + 1), dryR = dryLine[1].read (lookahead + firDelay + 1);
             left[i] = dryL + m * (wetL - dryL);
             right[i] = dryR + m * (wetR - dryR);
@@ -452,7 +570,7 @@ private:
 
     struct Mark { double pos; float P; };
     struct Hop { double centre; float P, conf; bool voiced; };
-    struct Grain { double centreOut, centreIn; float invL, f, g; };
+    struct Grain { double centreOut, centreIn; float invL, f; };
 
     Params p;
     double sr = 44100.0;
@@ -466,7 +584,18 @@ private:
     TubeStage tube[2];
     float tubeNorm = 1.0f;
     PitchDetector det;
-    Smoothed driveSm, mixSm, idSm, logHSm, logFSm, logASm;
+    TransientDetector tdet;
+    PeriodTracker tracker;
+    Smoothed driveSm, mixSm, idSm, logHSm, logFSm, logASm, bypSm, logPSm;
+    static constexpr int kDecSize = 1024, kMaxOnsets = 8;
+    Biquad markLp[2];
+    float decRing[kDecSize] {};
+    int decD = 4;
+    std::vector<float> refSeg;
+    double onsets[kMaxOnsets] {};
+    int numOnsets = 0;
+    double riseLen = 96.0, fallLen = 720.0, holdLen = 1400.0;
+    float bLast = 0.0f;
     std::vector<float> hann = std::vector<float> (1025, 0.0f);
     Mark marks[kMaxMarks];
     int markHead = 0, markCount = 0;
@@ -504,7 +633,8 @@ private:
     void recordHop()
     {
         hopHead = (hopHead + 1) % kHopRing;
-        hops[hopHead] = { now - (double) det.windowCentreLag(), det.periodSamples(), det.confidence(), det.voiced() };
+        const float tracked = tracker.push (det.voiced(), det.periodSamples());
+        hops[hopHead] = { now - (double) det.windowCentreLag(), tracked, det.confidence(), tracked > 0.0f };
         hopCount = std::min (hopCount + 1, kHopRing);
     }
 
@@ -522,9 +652,143 @@ private:
         return best;
     }
 
+    void addOnset (double t)
+    {
+        if (numOnsets == kMaxOnsets) { for (int i = 1; i < kMaxOnsets; ++i) onsets[i - 1] = onsets[i]; --numOnsets; }
+        onsets[numOnsets++] = t;
+    }
+
+    /** Transient bypass weight at output time tOut: 0 -> 1 over riseLen ending at the onset (possible because the output
+        lags the input by the look-ahead), 1 until holdLen after it, then 1 -> 0 over fallLen. Raised-cosine edges, no steps. */
+    float transientWeight (double tOut)
+    {
+        float w = 0.0f;
+        int k = 0;
+        for (int i = 0; i < numOnsets; ++i)
+        {
+            const double dt = tOut - onsets[i];
+            if (dt > holdLen + fallLen) continue; // finished: dropped
+            onsets[k++] = onsets[i];
+            double v;
+            if (dt < -riseLen) continue;
+            else if (dt < 0.0) v = 0.5 - 0.5 * std::cos (kPi * (dt + riseLen) / riseLen);
+            else if (dt <= holdLen) v = 1.0;
+            else v = 0.5 + 0.5 * std::cos (kPi * (dt - holdLen) / fallLen);
+            w = std::max (w, (float) v);
+        }
+        numOnsets = k;
+        return w;
+    }
+
+    /** Next analysis marks. Voiced: the predicted position last + P is moved within +-P/4 to the best waveform match; the
+        search needs the signal one period beyond the candidate, so marks are made 2.25 P after the previous one. */
+    void updateMarks()
+    {
+        const bool aligned = tracker.period() > 0.0f;
+        for (int guard = 0; guard < 4; ++guard)
+        {
+            const double last = marks[markHead].pos;
+            if (! aligned)
+            {
+                if (now < last + (double) curP) break;
+                addMark (last + (double) curP, curP);
+                continue;
+            }
+            if (now - last > 6.0 * (double) curP) { addMark (now - 3.0 * (double) curP, curP); continue; } // long gap: restart
+            if (now < last + 2.25 * (double) curP + (double) (decD + 2)) break;
+            addMark (alignMark (last + (double) curP, curP, last), curP);
+        }
+    }
+
+    /** Position within pred +- P/4 whose following period best matches (normalised cross-correlation) the period following
+        `last`. Coarse on the decimated copy, then +-D samples at the full rate with a parabolic peak. At most P/2 lags
+        of P samples, all inside the recorded history and 2 or more samples before now. */
+    double alignMark (double pred, float P, double last)
+    {
+        const long nowI = (long) now;
+        const int D = decD, Pi = (int) std::lround (P), quarter = std::max (1, Pi / 4), Pd = std::max (4, Pi / D);
+        if (Pi >= (int) refSeg.size()) return pred;
+        const long idxMax = nowI / D;
+        const long R = (long) std::lround (last / D);
+        const long k0 = (long) std::lround ((pred - quarter) / (double) D);
+        const long k1 = std::min ((long) std::lround ((pred + quarter) / (double) D), idxMax - 1 - Pd);
+        if (k1 < k0 || R < idxMax - kDecSize + 1 || k0 < idxMax - kDecSize + 1) return pred;
+        auto dec = [&] (long j) { return decRing[(size_t) (j & (kDecSize - 1))]; };
+
+        double refE = 1.0e-20;
+        for (int i = 0; i < Pd; ++i) refE += (double) dec (R + i) * dec (R + i);
+        long bestK = k0;
+        double bestV = -1.0e30;
+        for (long k = k0; k <= k1; ++k)
+        {
+            double ab = 0.0, bb = 1.0e-20;
+            for (int i = 0; i < Pd; ++i) { const double y = dec (k + i); ab += y * dec (R + i); bb += y * y; }
+            const double v = ab / std::sqrt (refE * bb);
+            if (v > bestV) { bestV = v; bestK = k; }
+        }
+        if (bestV < 0.05) return pred; // nothing to match
+
+        // fine: reference period at the exact (fractional) previous mark, candidates at integer positions
+        double refFine = 1.0e-20;
+        for (int i = 0; i < Pi; ++i)
+        {
+            const float d = (float) (now - (last + (double) i) + 1.0);
+            const float v = 0.5f * (hist[0].readFrac (d) + hist[1].readFrac (d));
+            refSeg[(size_t) i] = v;
+            refFine += (double) v * v;
+        }
+        double sc[2 * 64 + 1] {};
+        const int span = std::min (D, 64);
+        const long c0 = bestK * D;
+        int bestI = span;
+        double best = -1.0e30;
+        for (int j = -span; j <= span; ++j)
+        {
+            const long c = c0 + j;
+            double ab = 0.0, bb = 1.0e-20;
+            if (c + Pi <= nowI - 1)
+                for (int i = 0; i < Pi; ++i)
+                {
+                    const int d = (int) (nowI - (c + i) + 1);
+                    const double y = 0.5 * ((double) hist[0].read (d) + (double) hist[1].read (d));
+                    ab += y * (double) refSeg[(size_t) i];
+                    bb += y * y;
+                }
+            sc[j + span] = ab / std::sqrt (refFine * bb);
+            if (sc[j + span] > best) { best = sc[j + span]; bestI = j + span; }
+        }
+        double off = 0.0;
+        if (bestI > 0 && bestI < 2 * span)
+        {
+            const double a = sc[bestI - 1], b = sc[bestI], c = sc[bestI + 1], den = a - 2.0 * b + c;
+            if (den < -1.0e-12) off = clampv (0.5 * (a - c) / den, -0.5, 0.5);
+        }
+        return clampv ((double) (c0 + bestI - span) + off, pred - (double) quarter, pred + (double) quarter);
+    }
+
+    /** Local period at input time t from the spacing of the aligned marks (each spacing sits at the middle of its two marks,
+        linear in between). The marks are made 1.25 P after their position, so this sees the period at t without the detector's
+        window lag. Returns 0 when there are fewer than 2 marks or the spacing is not within 12 % of `reference`. */
+    float markPeriodAt (double t, float reference) const
+    {
+        if (markCount < 2) return 0.0f;
+        double prevMid = 0.0, prevSp = 0.0, value = -1.0;
+        for (int k = 0; k < markCount - 1; ++k) // newest first
+        {
+            const Mark& b = marks[(markHead - k + kMaxMarks) % kMaxMarks];
+            const Mark& a = marks[(markHead - k - 1 + kMaxMarks) % kMaxMarks];
+            const double mid = 0.5 * (a.pos + b.pos), sp = b.pos - a.pos;
+            if (t >= mid) { value = k == 0 ? sp : prevSp + (sp - prevSp) * (t - mid) / std::max (1.0e-9, prevMid - mid); break; }
+            prevMid = mid;
+            prevSp = sp;
+            value = sp;
+        }
+        return std::fabs (value / (double) reference - 1.0) < 0.12 ? (float) value : 0.0f;
+    }
+
     /** Starts a grain centred on output time s. `lockedMark` >= 0 forces that mark (mark-locked synthesis); otherwise the mark
         nearest s among those whose whole read range is already recorded, else the oldest. */
-    void spawn (double s, float L, float f, float H, int lockedMark)
+    void spawn (double s, float L, float f, int lockedMark)
     {
         lastS = s;
         if (numGrains >= kMaxGrains) { ++dropped; return; }
@@ -543,7 +807,7 @@ private:
             }
         }
         const Mark& a = marks[idx];
-        grains[numGrains++] = { s, a.pos, 1.0f / L, f, std::min (1.0f, f * H / std::max (1.0f, a.P)) };
+        grains[numGrains++] = { s, a.pos, 1.0f / L, f };
     }
 
     /** Once per hop: envelope of the mono voice centred on the input time being filtered (now - look-ahead), then the next
@@ -573,15 +837,21 @@ private:
     {
         const float minP = (float) (sr / 1100.0), maxP = (float) (sr / 55.0);
         // Marks follow the newest detector result; synthesis follows the result for the input time it is producing now.
-        curP = det.voiced() ? clampv (det.periodSamples(), minP, maxP) : (float) (0.01 * sr);
-        bool voiced = det.voiced();
-        float P = curP;
+        curP = tracker.period() > 0.0f ? clampv (tracker.period(), minP, maxP) : (float) (0.01 * sr);
+        bool voiced = tracker.period() > 0.0f;
+        float P = curP, unvoicedW = 1.0f;
         if (const Hop* h = hopNear (now - (double) lookahead))
         {
             voiced = h->voiced;
             P = voiced ? clampv (h->P, minP, maxP) : (float) (0.01 * sr);
+            if (voiced && tracker.period() > 0.0f)
+                if (const float mp = markPeriodAt (now - (double) lookahead + (double) synP, P); mp > 0.0f) P = clampv (mp, minP, maxP);
+            const float x = clampv ((h->conf - 0.6f) / 0.25f, 0.0f, 1.0f);
+            unvoicedW = h->voiced ? 1.0f - x * x * (3.0f - 2.0f * x) : 1.0f; // 1 - smoothstep (0.6, 0.85, confidence)
         }
         synP = P;
+        bypSm.setTarget (unvoicedW);
+        logPSm.setTarget (std::log2 (P));
 
         const int note = currentNote();
         const bool useMidi = p.midi && note >= 0;
@@ -610,7 +880,8 @@ private:
         const float formantEff = p.link ? 12.0f * std::log2 (ratio) : p.formant;
         // Link on: grains are read at the pitch ratio. Link off: grains keep the envelope (f = 1) and the envelope stage moves it.
         const float f = p.link ? clampv (std::exp2 (formantEff / 12.0f), 0.25f, 4.0f) : 1.0f;
-        const float alpha = p.link ? 1.0f : clampv (std::exp2 (p.formant / 12.0f), 0.5f, 2.0f);
+        // Link on: the envelope stage follows the bypassed (unvoiced / transient) part, alpha = ratio^b (Ruling 7)
+        const float alpha = p.link ? clampv (std::exp2 (std::log2 (ratio) * bLast), 0.5f, 2.0f) : clampv (std::exp2 (p.formant / 12.0f), 0.5f, 2.0f);
         // Formant alone no longer leaves the identity path: the envelope stage does it (Ruling A2).
         const bool identity = p.mode == Mode::transpose && std::fabs (semis) < 0.005f;
 
@@ -624,6 +895,8 @@ private:
             logFSm.snap (logFSm.getTarget());
             logASm.snap (logASm.getTarget());
             idSm.snap (idSm.getTarget());
+            bypSm.snap (bypSm.getTarget());
+            logPSm.snap (logPSm.getTarget());
             snapPending = false;
         }
     }

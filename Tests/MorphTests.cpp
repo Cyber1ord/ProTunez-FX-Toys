@@ -369,6 +369,115 @@ float envelopePeakHz (const std::vector<float>& v, float f0, size_t from, size_t
     return (float) bestF;
 }
 
+
+/** Deterministic 2 s speech-like signal (peak <= 0.5) with its analytic f0 and segment bounds (Task B). */
+struct Speech
+{
+    Stereo s;
+    struct Seg { double t0, t1; };
+    std::vector<Seg> vowels;
+    double plosiveAt = 0.72;
+    static double f0In (double t)
+    {
+        const double vib = std::pow (2.0, 50.0 * std::sin (kTwoPi * 5.0 * t) / 1200.0);
+        if (t >= 0.0 && t < 0.6) return (120.0 + 40.0 * t / 0.6) * vib;
+        if (t >= 0.74 && t < 1.4) return 150.0;
+        if (t >= 1.5 && t < 2.0) return 200.0 * vib;
+        return 0.0;
+    }
+    explicit Speech (double sr) : s ((int) (2.0 * sr))
+    {
+        vowels = { { 0.0, 0.6 }, { 0.74, 1.4 }, { 1.5, 2.0 } };
+        const int n = (int) s.l.size();
+        const double join = 0.010;
+        auto edge = [&] (double t, double a, double b)
+        {
+            const double x = std::min (t - a, b - t);
+            return x >= join ? 1.0 : (x <= 0.0 ? 0.0 : 0.5 - 0.5 * std::cos (kTwoPi / 2.0 * x / join));
+        };
+        std::vector<double> y ((size_t) n, 0.0);
+        double ph = 0.0, pk = 0.0;
+        for (int i = 0; i < n; ++i)
+        {
+            const double t = i / sr, f0 = f0In (t);
+            if (f0 <= 0.0) continue;
+            double v = 0.0;
+            for (int k = 1; (double) k * f0 * 1.1 < 6000.0; ++k)
+            {
+                const double hz = (double) k * f0, e1 = (hz - 700.0) / 150.0, e2 = (hz - 1200.0) / 200.0;
+                v += (std::exp (-e1 * e1) + 0.6 * std::exp (-e2 * e2) + 0.05) * std::sin ((double) k * ph);
+            }
+            y[(size_t) i] = v;
+            pk = std::max (pk, std::fabs (v));
+            ph += kTwoPi * f0 / sr;
+        }
+        const double g = 0.3 / pk;
+        for (const auto& sg : vowels)
+            for (int i = (int) (sg.t0 * sr); i < (int) (sg.t1 * sr); ++i) y[(size_t) i] *= g * edge (i / sr, sg.t0, sg.t1);
+        NoiseSource ns;
+        Biquad hp1, hp2;
+        hp1.set (Biquad::Type::highPass, 4000.0f, 0.707f, 0.0f, sr);
+        hp2.set (Biquad::Type::highPass, 4000.0f, 0.707f, 0.0f, sr);
+        for (int i = 0; i < n; ++i)
+        {
+            const double t = i / sr;
+            const float w = ns.white();
+            const float fr = hp2.process (hp1.process (w)); // runs on every sample so its state is continuous
+            if (t >= 0.6 && t < 0.7) y[(size_t) i] += 0.1 * fr * edge (t, 0.6, 0.7);
+            if (t >= 0.72 && t < 0.723) y[(size_t) i] += 0.5 * w * std::exp (-(t - 0.72) / 0.001);
+            if (t >= 1.4 && t < 1.5) y[(size_t) i] += 0.05 * w * edge (t, 1.4, 1.5);
+        }
+        for (int i = 0; i < n; ++i) s.l[(size_t) i] = s.r[(size_t) i] = (float) y[(size_t) i];
+    }
+};
+
+/** YIN frames: integration window `win`, lags up to sr / 70, hop 256. centre = middle of the whole (window + lag) span. */
+struct YinFrame { double centre, halfSpan, hz; };
+std::vector<YinFrame> yinTrack (const std::vector<float>& v, double sr, size_t from, size_t to, int win = 1024, int hop = 256)
+{
+    const int tmax = (int) (sr / 70.0), tmin = std::max (2, (int) (sr / 1000.0));
+    std::vector<YinFrame> out;
+    std::vector<double> cm ((size_t) tmax + 2);
+    for (size_t s = from; s + (size_t) (win + tmax) + 1 <= to; s += (size_t) hop)
+    {
+        double run = 0.0;
+        for (int tau = 1; tau <= tmax; ++tau)
+        {
+            double acc = 0.0;
+            for (int j = 0; j < win; ++j)
+            {
+                const double x = (double) v[s + (size_t) j] - (double) v[s + (size_t) (j + tau)];
+                acc += x * x;
+            }
+            run += acc;
+            cm[(size_t) tau] = run > 0.0 ? acc * tau / run : 1.0;
+        }
+        for (int tau = tmin; tau < tmax; ++tau)
+            if (cm[(size_t) tau] < 0.1)
+            {
+                while (tau + 1 < tmax && cm[(size_t) tau + 1] < cm[(size_t) tau]) ++tau;
+                const double a = cm[(size_t) tau - 1], b = cm[(size_t) tau], c = cm[(size_t) tau + 1];
+                const double den = a - 2.0 * b + c, off = std::fabs (den) > 1e-12 ? 0.5 * (a - c) / den : 0.0;
+                const double lag = (double) tau + off;
+                out.push_back ({ (double) s + 0.5 * ((double) win + lag), 0.5 * ((double) win + (double) tmax), sr / lag });
+                break;
+            }
+    }
+    return out;
+}
+
+/** max |v[i] - v[i-1]| over i in [from, to) skipping steps that touch [exLo, exHi). */
+float maxStepExcl (const std::vector<float>& v, size_t from, size_t to, size_t exLo, size_t exHi)
+{
+    float m = 0.0f;
+    for (size_t i = std::max<size_t> (1, from); i < to && i < v.size(); ++i)
+    {
+        if (i >= exLo && i - 1 < exHi) continue;
+        m = std::max (m, std::fabs (v[i] - v[i - 1]));
+    }
+    return m;
+}
+
 Morph::Params morphP() { return Morph::Params {}; }
 
 Stereo through (Morph::Params p, Stereo in, double sr = kSr)
@@ -636,9 +745,7 @@ TEST_CASE ("Morph: with only Formant moved the wet lags the dry by latency() wit
             const auto out = through (p, in, sr);
             const int lag = xcorrLag (out.l, in.l, lat - halfP, lat + halfP, at (0.5, sr), at (1.5, sr));
             INFO ("sr " << sr << " formant " << formant << " latency " << lat << " lag " << lag);
-            // Formant +1: exact. Formant +3 also reshapes the waveform, so until Task B centres marks on the glottal
-            // pulse the correlation peak moves by up to P/8 (measured 22 to 49 samples); Task B tightens it to +-1.
-            REQUIRE (std::abs (lag - lat) <= (formant < 2.0f ? 1 : halfP / 4));
+            REQUIRE (std::abs (lag - lat) <= 1);
         }
     }
 }
@@ -660,6 +767,251 @@ TEST_CASE ("Morph: every pitch shift is centred on latency()")
     }
 }
 
+
+// ---- Task B: aligned marks, period tracking, unvoiced and transient bypass --------------------------------------
+
+TEST_CASE ("TransientDetector: fires on clicks and onsets, not on steady voice or noise, with a 30 ms refractory time")
+{
+    using TD = Morph::TransientDetector;
+    auto count = [] (const std::vector<float>& v, size_t from, size_t to, double sr, std::vector<size_t>* where = nullptr)
+    {
+        TD td;
+        td.prepare (sr);
+        int c = 0;
+        for (size_t i = 0; i < v.size(); ++i)
+            if (td.push (v[i]) && i >= from && i < to) { ++c; if (where) where->push_back (i); }
+        return c;
+    };
+    // steady voices (sharp glottal pulses at low f0 are the hard case) and noise never fire after the first 0.2 s
+    for (float f0 : { 60.0f, 80.0f, 100.0f, 150.0f, 250.0f })
+    {
+        const auto v = vowel (48000, f0, kSr);
+        INFO ("steady vowel f0 " << f0);
+        REQUIRE (count (v.l, at (0.2), v.l.size(), kSr) == 0);
+    }
+    REQUIRE (count (vibratoVowel (48000, 150.0f, 50.0, 5.0, kSr).l, at (0.2), 48000, kSr) == 0);
+    REQUIRE (count (whiteFs (48000, 0.3f, kSr).l, at (0.2), 48000, kSr) == 0);
+    REQUIRE (count (std::vector<float> (48000, 0.0f), 0, 48000, kSr) == 0);
+
+    // a vowel starting out of silence fires once, within 2 ms of its start
+    auto onset = vowel (48000, 150.0f, kSr);
+    for (size_t i = 0; i < at (0.5); ++i) onset.l[i] = 0.0f;
+    std::vector<size_t> where;
+    REQUIRE (count (onset.l, at (0.45), 48000, kSr, &where) == 1);
+    REQUIRE (where[0] >= at (0.5));
+    REQUIRE (where[0] <= at (0.5) + 96);
+
+    // a click on a vowel fires on the click sample; 10 ms apart gives one onset, 40 ms apart two
+    auto clicks = vowel (48000, 150.0f, kSr);
+    for (auto& x : clicks.l) x *= 0.2f / 0.3f;
+    clicks.l[at (0.5)] += 0.8f;
+    where.clear();
+    REQUIRE (count (clicks.l, at (0.3), 48000, kSr, &where) == 1);
+    REQUIRE (where[0] <= at (0.5) + 1);
+    auto two = clicks;
+    two.l[at (0.5) + 480] += 0.8f;
+    REQUIRE (count (two.l, at (0.3), 48000, kSr) == 1);
+    two = clicks;
+    two.l[at (0.5) + 1920] += 0.8f;
+    REQUIRE (count (two.l, at (0.3), 48000, kSr) == 2);
+}
+
+TEST_CASE ("Morph: the period tracker takes the median of 3 hops and ignores one- and two-hop octave jumps")
+{
+    Morph::PeriodTracker t;
+    t.reset();
+    for (int i = 0; i < 10; ++i) t.push (true, 320.0f);
+    REQUIRE (t.period() == Approx (320.0f).epsilon (0.001));
+    // an outlier at half the period, once or twice, is ignored (octave guard)
+    for (int run : { 1, 2 })
+    {
+        for (int i = 0; i < run; ++i) REQUIRE (std::fabs (t.push (true, 160.0f) / 320.0f - 1.0f) < 0.03f);
+        for (int i = 0; i < 3; ++i) REQUIRE (std::fabs (t.push (true, 320.0f) / 320.0f - 1.0f) < 0.03f);
+    }
+    // and at the double period
+    for (int i = 0; i < 2; ++i) REQUIRE (std::fabs (t.push (true, 640.0f) / 320.0f - 1.0f) < 0.03f);
+    for (int i = 0; i < 3; ++i) REQUIRE (std::fabs (t.push (true, 320.0f) / 320.0f - 1.0f) < 0.03f);
+    // a single non-octave outlier is removed by the median
+    REQUIRE (std::fabs (t.push (true, 290.0f) / 320.0f - 1.0f) < 0.03f);
+    REQUIRE (std::fabs (t.push (true, 320.0f) / 320.0f - 1.0f) < 0.03f);
+    // a real octave change that repeats for 3 hops is followed
+    float last = 0.0f;
+    for (int i = 0; i < 3; ++i) last = t.push (true, 160.0f);
+    REQUIRE (last == Approx (160.0f).epsilon (0.03));
+    // a real glide (not an octave) is followed within 3 hops
+    for (int i = 0; i < 3; ++i) last = t.push (true, 200.0f);
+    REQUIRE (last == Approx (200.0f).epsilon (0.03));
+    // unvoiced resets
+    REQUIRE (t.push (false, 0.0f) == 0.0f);
+    REQUIRE (t.push (true, 400.0f) == Approx (400.0f).epsilon (0.001));
+}
+
+TEST_CASE ("Morph: the bypass weight is 1 on noise and 0 on a steady voice, and returns to 0 after silence")
+{
+    auto p = morphP();
+    p.pitch = 5.0f;
+    {
+        Morph m;
+        m.setParams (p);
+        m.prepare (kSr, kBlock);
+        auto n = whiteFs (48000, 0.3f, kSr);
+        run (m, n);
+        INFO ("noise weight " << m.bypassWeight());
+        REQUIRE (m.bypassWeight() > 0.99f);
+    }
+    {
+        Morph m;
+        m.setParams (p);
+        m.prepare (kSr, kBlock);
+        auto v = vowel (48000, 150.0f, kSr);
+        run (m, v);
+        INFO ("voice weight " << m.bypassWeight());
+        REQUIRE (m.bypassWeight() < 0.01f);
+    }
+}
+
+// Guard on the Task C + A engine (measured 2.0 / 3.8 cents before Task B; RED only on v0.4). Task B must keep it: the marks now
+// come from the aligned waveform and the synthesis period from their spacing.
+TEST_CASE ("Morph: pitch-shifted speech tracks the target pitch without warble")
+{
+    const Speech sp (kSr);
+    const int lat = Morph::latencyFor (kSr);
+    for (float semis : { 5.0f, -5.0f })
+    {
+        auto p = morphP();
+        p.pitch = semis;
+        const auto out = through (p, sp.s);
+        const auto frames = yinTrack (out.l, kSr, 0, out.l.size());
+        double sum2 = 0.0, steadySum = 0.0, steadySum2 = 0.0;
+        int n = 0, ns = 0;
+        for (const auto& f : frames)
+        {
+            const double tc = (f.centre - lat) / kSr, hs = f.halfSpan / kSr;
+            for (const auto& sg : sp.vowels)
+                if (tc - hs >= sg.t0 + 0.05 && tc + hs <= sg.t1)
+                {
+                    const double cents = 1200.0 * std::log2 (f.hz / (Speech::f0In (tc) * std::pow (2.0, (double) semis / 12.0)));
+                    sum2 += cents * cents;
+                    ++n;
+                    if (sg.t0 == 0.74) { steadySum += cents; steadySum2 += cents * cents; ++ns; }
+                }
+        }
+        REQUIRE (n > 20);
+        REQUIRE (ns > 5);
+        const double rmsC = std::sqrt (sum2 / n), mean = steadySum / ns, sd = std::sqrt (std::max (0.0, steadySum2 / ns - mean * mean));
+        INFO ("semis " << semis << " frames " << n << " rms cents " << rmsC << " steady frames " << ns << " mean " << mean << " sd " << sd);
+        REQUIRE (rmsC < 10.0);
+        REQUIRE (sd < 3.0);
+    }
+}
+
+// Guard (passed on the Task C + A engine: max step 0.208 vs input 0.220).
+TEST_CASE ("Morph: speech through Voice Morph has no clicks")
+{
+    const Speech sp (kSr);
+    const int lat = Morph::latencyFor (kSr);
+    const size_t plo = at (sp.plosiveAt), ex = at (0.005);
+    struct Setting { float pitch, formant; bool link; Morph::Mode mode; };
+    for (const auto& st : { Setting { 7.0f, -3.0f, false, Morph::Mode::transpose }, Setting { -5.0f, 0.0f, true, Morph::Mode::transpose },
+                            Setting { 0.0f, 0.0f, false, Morph::Mode::quantize } })
+    {
+        auto p = morphP();
+        p.pitch = st.pitch;
+        p.formant = st.formant;
+        p.link = st.link;
+        p.mode = st.mode;
+        p.key = 0;
+        p.scale = Morph::Scale::major;
+        const auto out = through (p, sp.s);
+        const float mIn = maxStepExcl (sp.s.l, 0, sp.s.l.size(), plo - ex, plo + ex);
+        const float mOut = maxStepExcl (out.l, 0, out.l.size(), plo + (size_t) lat - ex, plo + (size_t) lat + ex);
+        INFO ("pitch " << st.pitch << " formant " << st.formant << " link " << st.link << " mode " << (int) st.mode << ": max step out " << mOut << " in " << mIn);
+        REQUIRE (allFinite (out));
+        REQUIRE (mOut < 1.5f * mIn + 0.005f);
+    }
+}
+
+TEST_CASE ("Morph: an attack passes once, on time, when the pitch is shifted")
+{
+    const int lat = Morph::latencyFor (kSr);
+    auto in = vowel (72000, 150.0f, kSr);
+    for (auto& x : in.l) x *= 0.2f / 0.3f;
+    const size_t click = at (0.75);
+    in.l[click] += 0.8f;
+    for (size_t i = 0; i < in.l.size(); ++i) in.r[i] = in.l[i];
+    for (float semis : { 7.0f, -7.0f })
+    {
+        auto p = morphP();
+        p.pitch = semis;
+        const auto out = through (p, in);
+        const size_t lo = click + (size_t) lat - at (0.030), hi = click + (size_t) lat + at (0.030);
+        int over = 0;
+        size_t where = 0;
+        for (size_t i = lo; i < hi; ++i)
+            if (std::fabs (out.l[i]) > 0.6f) { ++over; where = i; }
+        INFO ("semis " << semis << " samples over 0.6: " << over << " at " << (long) where << " expected " << click + (size_t) lat);
+        REQUIRE (over == 1);
+        REQUIRE (std::abs ((long) where - (long) (click + (size_t) lat)) <= 1);
+    }
+}
+
+TEST_CASE ("Morph: noise and breaths do not warble when the pitch is shifted")
+{
+    const auto in = whiteFs (96000, 0.3f, kSr);
+    const int lat = Morph::latencyFor (kSr);
+    for (auto mode : { Morph::Mode::transpose, Morph::Mode::quantize, Morph::Mode::robot })
+        for (bool link : { false, true })
+        {
+            auto p = morphP();
+            p.mode = mode;
+            p.pitch = 5.0f;
+            p.link = link;
+            const auto out = through (p, in);
+            const float ac = autocorrMax (out.l, at (0.5) + (size_t) lat, at (1.5) + (size_t) lat, 300, 960);
+            const float dB = gainToDb (rms (out.l, at (0.5) + (size_t) lat, at (1.5) + (size_t) lat) / rms (in.l, at (0.5), at (1.5)));
+            INFO ("mode " << (int) mode << " link " << link << " autocorr " << ac << " level dB " << dB);
+            REQUIRE (ac < 0.1f);
+            REQUIRE (std::fabs (dB) <= 3.0f);
+        }
+}
+
+// Guard (the detector already tracks 188 of 188 hops); the octave rule itself is tested by the PeriodTracker test above.
+TEST_CASE ("Morph: the pitch detector does not jump octaves on a voice with a weak fundamental")
+{
+    // vowel at 150 Hz whose fundamental is 0.2 x the amplitude of the second harmonic
+    const int n = 96000;
+    Stereo in (n);
+    double pk = 0.0;
+    for (int i = 0; i < n; ++i)
+    {
+        double y = 0.0;
+        for (int k = 1; k * 150.0 < 6000.0; ++k)
+        {
+            const double hz = k * 150.0, e1 = (hz - 700.0) / 150.0, e2 = (hz - 1200.0) / 200.0;
+            double a = std::exp (-e1 * e1) + 0.6 * std::exp (-e2 * e2) + 0.05;
+            if (k == 1) a = 0.2 * (std::exp (-((300.0 - 700.0) / 150.0) * ((300.0 - 700.0) / 150.0)) + 0.6 * std::exp (-((300.0 - 1200.0) / 200.0) * ((300.0 - 1200.0) / 200.0)) + 0.05);
+            y += a * std::sin (kTwoPi * k * 150.0 * i / kSr);
+        }
+        in.l[(size_t) i] = (float) y;
+        pk = std::max (pk, std::fabs (y));
+    }
+    for (int i = 0; i < n; ++i) in.l[(size_t) i] *= (float) (0.3 / pk), in.r[(size_t) i] = in.l[(size_t) i];
+    auto p = morphP();
+    p.pitch = 5.0f;
+    Morph m;
+    m.setParams (p);
+    m.prepare (kSr, kBlock);
+    int good = 0, total = 0;
+    run (m, in, [&] (size_t i)
+    {
+        if (i < at (0.5) || i >= at (1.5)) return;
+        ++total;
+        if (std::fabs (m.trackedPeriod() / 320.0f - 1.0f) <= 0.03f) ++good;
+    });
+    INFO ("tracked within 3 % of 320: " << good << " of " << total);
+    REQUIRE (total > 150);
+    REQUIRE (good >= (int) std::ceil (0.99 * total));
+}
 
 TEST_CASE ("Fft: forward then inverse gives the input back and a bin-centred sine lands in its bin")
 {
