@@ -1,6 +1,7 @@
 // Voice Morph screen (like Little AlterBoy): Pitch and Formant knobs, Link, Transpose / Quantize / Robot, Drive, Mix, MIDI.
 #include "../Params/MorphParams.h"
 #include "EffectView.h"
+#include <algorithm>
 
 namespace ptfx::ui
 {
@@ -25,7 +26,7 @@ public:
     MorphView (ProTunezFXToysProcessor& p) : EffectView (p, EffectId::morph),
         pitchLed ([&p] { return pitchText (p); }, accent (EffectId::morph), 20.0f),
         formantLed ([&p] { return params::getb (p.apvts, "morph_link") ? juce::String ("LINK") : signedSt (params::get (p.apvts, "morph_formant")); }, accent (EffectId::morph), 20.0f),
-        midiLed ([&p] { const int n = p.getMorphNote(); return u8 ("MIDI note: ") + (n < 0 ? u8 ("\xe2\x80\x94") : noteName (n)); }, accent (EffectId::morph), 14.0f)
+        midiLed ([&p] { return midiText (p); }, accent (EffectId::morph), 12.0f)
     {
         knob ("morph_pitch", "", 140, 210, 130).setValueFormatter ([] (float v) { return signedSt (v) + " st"; });
         knob ("morph_formant", "", 380, 210, 130).setValueFormatter ([] (float v) { return signedSt (v) + " st"; });
@@ -46,7 +47,8 @@ public:
         tweakButton (868, 300, 70);
 
         tweakHeight = 120;
-        auto* tips = new juce::Label ({}, u8 ("MIDI CONTROL: Transpose / Quantize = play intervals from middle C (C4 = no shift)  ·  Robot = the key you hold is the note (vocoder-style)\n"
+        auto* tips = new juce::Label ({}, u8 ("MIDI CONTROL: Transpose / Quantize = play intervals from middle C (C4 = no shift)  ·  Robot = the key you hold is the note\n"
+                                              "Chords: up to 4 held keys = 4 voices  \xc2\xb7  Robot + MIDI = vocoder\n"
                                               "Robot: Pitch 0 = C5, one octave above middle C  ·  Link: Formant follows Pitch like a sample speeding up\n"
                                               "Shift-drag fine  ·  double-click reset  ·  right-click exact value  ·  Logic AU does not send MIDI to audio effects (VST3 and standalone only)"));
         tips->setFont (font (12.0f));
@@ -56,7 +58,7 @@ public:
         tweak.addAndMakeVisible (tips);
         tipsOwner.reset (tips);
         tweak.addAndMakeVisible (midiLed);
-        midiLed.setBounds (760, 44, 190, 34);
+        midiLed.setBounds (748, 44, 208, 34);
     }
 
     juce::String subtitle() const override { return "Monophonic voice manipulation"; }
@@ -87,6 +89,17 @@ public:
     }
 
 private:
+    /** "MIDI notes: C4 E4 G4" (low to high) or a dash when no key is held. */
+    static juce::String midiText (ProTunezFXToysProcessor& p)
+    {
+        auto notes = p.getMorphNotes();
+        std::sort (notes.begin(), notes.end());
+        juce::String list;
+        for (int n : notes)
+            if (n >= 0) list += (list.isEmpty() ? "" : " ") + noteName (n);
+        return u8 ("MIDI notes: ") + (list.isEmpty() ? u8 ("\xe2\x80\x94") : list);
+    }
+
     static juce::String pitchText (ProTunezFXToysProcessor& p)
     {
         const float pitch = params::get (p.apvts, "morph_pitch");

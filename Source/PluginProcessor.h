@@ -3,6 +3,7 @@
 #include "DSP/Echo.h"
 #include "DSP/Heat.h"
 #include "DSP/Morph.h"
+#include <array>
 #include "DSP/Plate.h"
 #include "EffectIds.h"
 #include "PresetManager.h"
@@ -49,6 +50,14 @@ public:
 
     /** The MIDI note Voice Morph is following right now (0..127), or -1 when no key is held. */
     int getMorphNote() const { return morph.currentNote(); }
+    /** The held keys Voice Morph is playing (the last 4 pressed, oldest first); -1 = empty slot. */
+    std::array<int, 4> getMorphNotes() const
+    {
+        std::array<int, 4> n {};
+        const auto packed = morph.heldNotesPacked();
+        for (int i = 0; i < 4; ++i) { const auto b = (packed >> (8 * i)) & 0xFFu; n[(size_t) i] = b == 0xFFu ? -1 : (int) b; }
+        return n;
+    }
 
     /** Echo's custom rhythm pattern (from the Rhythm editor). Message thread only. */
     void setEchoPattern (const ptfx::RhythmPattern& p);

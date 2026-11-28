@@ -3,6 +3,7 @@
 #include "../Source/DSP/Envelope.h"
 #include "../Source/DSP/Fft.h"
 #include "../Source/DSP/Morph.h"
+#include "../Source/DSP/Vocoder.h"
 #include <algorithm>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -1344,4 +1345,263 @@ TEST_CASE ("Morph: every mode is silent, DC-free, finite and lets go at 44.1, 48
                 REQUIRE (peak (d.l, (size_t) s1 / 2) < 1e-6f);
                 REQUIRE (peak (d.r, (size_t) s1 / 2) < 1e-6f);
             }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Task D: chords, MIDI multi-note input, vocoder Robot
+// ---------------------------------------------------------------------------------------------------------------------
+namespace
+{
+struct Peak { float hz, mag; };
+
+/** Local maxima of a Hann-windowed DFT magnitude of v[from, to), scanned in 0.25 Hz steps over [loHz, hiHz], strongest first. */
+std::vector<Peak> spectralPeaks (const std::vector<float>& v, size_t from, size_t to, double sr, float loHz, float hiHz)
+{
+    const size_t n = to - from;
+    std::vector<float> w (n);
+    for (size_t i = 0; i < n; ++i) w[i] = v[from + i] * (float) (0.5 - 0.5 * std::cos (kTwoPi * (double) i / (double) n));
+    std::vector<double> mag;
+    for (double hz = loHz; hz <= hiHz + 1.0e-9; hz += 0.25)
+    {
+        const double ph = kTwoPi * hz / sr, c = std::cos (ph), s = std::sin (ph);
+        double re = 0.0, im = 0.0, cr = 1.0, ci = 0.0;
+        for (size_t i = 0; i < n; ++i)
+        {
+            re += (double) w[i] * cr;
+            im -= (double) w[i] * ci;
+            const double nr = cr * c - ci * s;
+            ci = cr * s + ci * c;
+            cr = nr;
+        }
+        mag.push_back (std::sqrt (re * re + im * im));
+    }
+    std::vector<Peak> pk;
+    for (size_t k = 1; k + 1 < mag.size(); ++k)
+        if (mag[k] > mag[k - 1] && mag[k] >= mag[k + 1]) pk.push_back ({ (float) (loHz + 0.25 * (double) k), (float) mag[k] });
+    std::sort (pk.begin(), pk.end(), [] (const Peak& a, const Peak& b) { return a.mag > b.mag; });
+    return pk;
+}
+
+/** Runs a Morph with MIDI on; `events` (time s, note, on) are applied at the first block that starts at or after the time. */
+struct NoteEvent { double t; int note; bool on; };
+Stereo withNotes (Morph::Params p, Stereo in, const std::vector<NoteEvent>& events, double sr = kSr)
+{
+    p.midi = true;
+    Morph m;
+    m.setParams (p);
+    m.prepare (sr, kBlock);
+    std::vector<bool> done (events.size(), false);
+    run (m, in, [&] (size_t i)
+    {
+        for (size_t e = 0; e < events.size(); ++e)
+            if (! done[e] && i >= at (events[e].t, sr)) { done[e] = true; if (events[e].on) m.noteOn (events[e].note); else m.noteOff (events[e].note); }
+    });
+    return in;
+}
+
+bool nearHz (float hz, double target, double tol = 0.01) { return std::fabs ((double) hz / target - 1.0) < tol; }
+float dB (float a, float b) { return gainToDb (a / b); }
+} // namespace
+
+TEST_CASE ("Morph: a two-note chord produces both target pitches within 1 %")
+{
+    {
+        auto p = morphP();
+        p.link = true;
+        const auto out = withNotes (p, sineFs (96000, 220.0f, 0.3f, kSr), { { 0.0, 64, true }, { 0.0, 67, true } });
+        const auto pk = spectralPeaks (out.l, at (0.5), at (1.5), kSr, 150.0f, 500.0f);
+        REQUIRE (pk.size() >= 2);
+        INFO ("strongest peaks " << pk[0].hz << " (" << pk[0].mag << "), " << pk[1].hz << " (" << pk[1].mag << ")");
+        const double a = 220.0 * std::pow (2.0, 4.0 / 12.0), b = 220.0 * std::pow (2.0, 7.0 / 12.0);
+        const bool order = pk[0].hz < pk[1].hz;
+        REQUIRE (nearHz (order ? pk[0].hz : pk[1].hz, a));
+        REQUIRE (nearHz (order ? pk[1].hz : pk[0].hz, b));
+        REQUIRE (std::fabs (dB (pk[0].mag, pk[1].mag)) < 6.0f);
+        for (size_t k = 2; k < pk.size(); ++k)
+            if (std::fabs (pk[k].hz - pk[0].hz) > 6.0f && std::fabs (pk[k].hz - pk[1].hz) > 6.0f)
+                REQUIRE (dB (pk[1].mag, pk[k].mag) >= 20.0f);
+    }
+    {
+        auto p = morphP();
+        const auto out = withNotes (p, vowel (96000, 150.0f, kSr), { { 0.0, 64, true }, { 0.0, 67, true } });
+        const auto pk = spectralPeaks (out.l, at (0.5), at (1.5), kSr, 150.0f, 260.0f);
+        REQUIRE (pk.size() >= 2);
+        INFO ("vowel peaks " << pk[0].hz << ", " << pk[1].hz);
+        const double a = 150.0 * std::pow (2.0, 4.0 / 12.0), b = 150.0 * std::pow (2.0, 7.0 / 12.0);
+        const bool order = pk[0].hz < pk[1].hz;
+        REQUIRE (nearHz (order ? pk[0].hz : pk[1].hz, a));
+        REQUIRE (nearHz (order ? pk[1].hz : pk[0].hz, b));
+    }
+}
+
+TEST_CASE ("Morph: a Quantize chord snaps every voice to the scale")
+{
+    auto p = morphP();
+    p.mode = Morph::Mode::quantize;
+    p.link = true;
+    p.key = 0;
+    p.scale = Morph::Scale::major;
+    const auto out = withNotes (p, sineFs (96000, 282.0f, 0.3f, kSr), { { 0.0, 64, true }, { 0.0, 67, true } });
+    const auto pk = spectralPeaks (out.l, at (0.5), at (1.5), kSr, 250.0f, 600.0f);
+    REQUIRE (pk.size() >= 2);
+    INFO ("peaks " << pk[0].hz << ", " << pk[1].hz);
+    const bool order = pk[0].hz < pk[1].hz;
+    REQUIRE (nearHz (order ? pk[0].hz : pk[1].hz, 349.23));
+    REQUIRE (nearHz (order ? pk[1].hz : pk[0].hz, 440.00));
+}
+
+TEST_CASE ("Morph: chords keep the level and voices fade without clicks")
+{
+    const auto in = vowel (144000, 150.0f, kSr);
+    auto p = morphP();
+    const auto out = withNotes (p, in, { { 0.5, 64, true }, { 1.0, 67, true }, { 1.5, 71, true }, { 2.0, 71, false }, { 2.5, 67, false } });
+    const float one = rms (out.l, at (0.7), at (0.95)), three = rms (out.l, at (1.7), at (1.95));
+    INFO ("max step out " << maxStep (out.l) << " in " << maxStep (in.l) << "; rms 1 voice " << one << " 3 voices " << three << " = " << dB (three, one) << " dB; peak " << peak (out.l));
+    REQUIRE (allFinite (out));
+    REQUIRE (peak (out.l) < 4.0f);
+    REQUIRE (maxStep (out.l) < 2.0f * maxStep (in.l) + 0.02f);
+    REQUIRE (dB (three, one) < 4.8f);
+}
+
+TEST_CASE ("Morph: Robot with a held key is a vocoder with the carrier at that note")
+{
+    auto p = morphP();
+    p.mode = Morph::Mode::robot;
+    const auto in = vowel (96000, 150.0f, kSr);
+    {
+        const auto out = withNotes (p, in, { { 0.0, 57, true } });
+        const float hz = yinHz (out.l, at (0.5), at (1.5), kSr);
+        const float env = envelopePeakHz (out.l, 220.0f, at (0.5), at (1.5), kSr);
+        INFO ("yin " << hz << " envelope peak " << env);
+        CHECK (hz == Approx (220.0f).epsilon (0.01));
+        CHECK (std::fabs (env / 700.0f - 1.0f) < 0.15f);
+    }
+    {
+        const auto out = withNotes (p, in, { { 0.0, 57, true }, { 0.0, 64, true } });
+        const auto pk = spectralPeaks (out.l, at (0.5), at (1.5), kSr, 150.0f, 400.0f);
+        REQUIRE (pk.size() >= 2);
+        INFO ("two-key peaks " << pk[0].hz << ", " << pk[1].hz);
+        const bool order = pk[0].hz < pk[1].hz;
+        CHECK (nearHz (order ? pk[0].hz : pk[1].hz, 220.00));
+        CHECK (nearHz (order ? pk[1].hz : pk[0].hz, 329.63));
+    }
+}
+
+TEST_CASE ("Morph: the vocoder is silent when the voice is silent")
+{
+    auto p = morphP();
+    p.mode = Morph::Mode::robot;
+    auto in = vowel (96000, 150.0f, kSr);
+    for (size_t i = at (1.0); i < in.l.size(); ++i) in.l[i] = in.r[i] = 0.0f;
+    const auto out = withNotes (p, in, { { 0.0, 57, true } });
+    REQUIRE (rms (out.l, at (0.5), at (1.0)) > 0.01f); // it did sound while the voice was there
+    REQUIRE (peak (out.l, at (1.5)) < 1e-6f);
+}
+
+TEST_CASE ("Morph: held notes are published as up to 4 bytes and the vocoder is active only for Robot with MIDI and a key")
+{
+    auto p = morphP();
+    p.midi = true;
+    Morph m;
+    m.setParams (p);
+    m.prepare (kSr, kBlock);
+    REQUIRE (m.heldNotesPacked() == 0xFFFFFFFFu);
+    for (int n : { 60, 64, 67, 71, 74 }) m.noteOn (n);
+    const auto packed = m.heldNotesPacked();
+    int got[4];
+    for (int i = 0; i < 4; ++i) got[i] = (int) ((packed >> (8 * i)) & 0xFFu);
+    INFO ("packed " << std::hex << packed);
+    REQUIRE (got[0] == 64);
+    REQUIRE (got[1] == 67);
+    REQUIRE (got[2] == 71);
+    REQUIRE (got[3] == 74); // the last 4 held keys (last-note priority)
+    REQUIRE (m.currentNote() == 74);
+    m.noteOff (74);
+    REQUIRE (m.currentNote() == 71);
+    m.allNotesOff();
+    REQUIRE (m.heldNotesPacked() == 0xFFFFFFFFu);
+    REQUIRE (m.currentNote() == -1);
+
+    for (auto mode : { Morph::Mode::transpose, Morph::Mode::quantize, Morph::Mode::robot })
+        for (bool midi : { false, true })
+        {
+            p.mode = mode;
+            p.midi = midi;
+            m.setParams (p);
+            m.allNotesOff();
+            REQUIRE (! m.vocoderActive());
+            m.noteOn (60);
+            INFO ("mode " << (int) mode << " midi " << midi);
+            REQUIRE (m.vocoderActive() == (mode == Morph::Mode::robot && midi));
+        }
+}
+
+TEST_CASE ("ChannelVocoder: 20 band centres rise and stay below 0.45 sample rate even with Formant +12 at 44.1, 48 and 96 kHz")
+{
+    for (double sr : { 44100.0, 48000.0, 96000.0 })
+    {
+        ChannelVocoder v;
+        v.prepare (sr);
+        for (float alpha : { 0.5f, 1.0f, 2.0f })
+        {
+            v.setFormant (alpha);
+            float prev = 0.0f;
+            for (int b = 0; b < ChannelVocoder::kBands; ++b)
+            {
+                const float c = v.bandCentreHz (b);
+                INFO ("sr " << sr << " alpha " << alpha << " band " << b << " centre " << c);
+                REQUIRE (c > prev);
+                REQUIRE (c < 0.45 * sr);
+                prev = c;
+            }
+        }
+    }
+}
+
+TEST_CASE ("Morph: four held keys in every mode process 1 s of 48 kHz stereo in under 250 ms")
+{
+    double worstMs = 0.0;
+    for (auto mode : { Morph::Mode::transpose, Morph::Mode::quantize, Morph::Mode::robot })
+        for (bool link : { false, true })
+        {
+            auto p = morphP();
+            p.mode = mode;
+            p.link = link;
+            p.pitch = 12.0f;
+            p.formant = -12.0f;
+            p.drive = 1.0f;
+            p.mix = 0.5f;
+            p.midi = true;
+            Morph m;
+            m.setParams (p);
+            m.prepare (kSr, kBlock);
+            for (int n : { 60, 64, 67, 71 }) m.noteOn (n);
+            auto s = vowel (48000, 150.0f, kSr);
+            const auto t0 = std::chrono::steady_clock::now();
+            run (m, s);
+            const double ms = std::chrono::duration<double, std::milli> (std::chrono::steady_clock::now() - t0).count();
+            worstMs = std::max (worstMs, ms);
+            UNSCOPED_INFO ("mode " << (int) mode << " link " << link << ": " << ms << " ms, dropped " << m.droppedGrains());
+            REQUIRE (allFinite (s));
+            REQUIRE (ms < 250.0);
+            REQUIRE (m.droppedGrains() == 0);
+        }
+    WARN ("Morph chord CPU worst case " << worstMs << " ms per 1 s");
+}
+
+TEST_CASE ("Morph: the PSOLA to vocoder cross-fade has no step and the vocoder holds its note at 44.1, 48 and 96 kHz")
+{
+    for (double sr : { 44100.0, 48000.0, 96000.0 })
+    {
+        auto p = morphP();
+        p.mode = Morph::Mode::robot;
+        const auto in = vowel ((int) (3.0 * sr), 150.0f, sr);
+        const auto out = withNotes (p, in, { { 0.8, 57, true }, { 1.6, 57, false } }, sr);
+        INFO ("sr " << sr << " max step out " << maxStep (out.l) << " in " << maxStep (in.l));
+        REQUIRE (allFinite (out));
+        REQUIRE (peak (out.l) < 4.0f);
+        REQUIRE (maxStep (out.l) < 2.0f * maxStep (in.l) + 0.02f);
+        const auto held = withNotes (p, in, { { 0.0, 57, true } }, sr);
+        REQUIRE (yinHz (held.l, at (1.0, sr), at (2.0, sr), sr) == Approx (220.0f).epsilon (0.01));
+    }
 }

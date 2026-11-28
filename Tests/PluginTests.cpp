@@ -377,6 +377,42 @@ TEST_CASE ("Voice Morph: a MIDI note from the host sets the Robot pitch")
     }
 }
 
+TEST_CASE ("Voice Morph: two MIDI notes from the host play a two-note harmony")
+{
+    Proc pr;
+    pr.set ("effect", 3.0f);
+    pr.set ("morph_mode", 0.0f); pr.set ("morph_link", 1.0f); pr.set ("morph_midi", 1.0f);
+    pr.silence (24000);
+    juce::MidiBuffer first;
+    first.addEvent (juce::MidiMessage::noteOn (1, 64, (juce::uint8) 100), 0);
+    first.addEvent (juce::MidiMessage::noteOn (1, 67, (juce::uint8) 100), 0);
+    auto out = pr.runMidi (sineBuffer (48000.0, 220.0f, 0.3f, 96000), first);
+    // Hann-windowed DFT over [1 s, 2 s), 0.25 Hz steps, 150..500 Hz: the two strongest local maxima
+    const int from = 48000, n = 48000;
+    std::vector<std::pair<double, double>> mag;
+    for (double hz = 150.0; hz <= 500.0; hz += 0.25)
+    {
+        const double ph = 6.283185307179586 * hz / 48000.0, c = std::cos (ph), s = std::sin (ph);
+        double re = 0.0, im = 0.0, cr = 1.0, ci = 0.0;
+        for (int i = 0; i < n; ++i)
+        {
+            const double w = (0.5 - 0.5 * std::cos (6.283185307179586 * i / n)) * out.getSample (0, from + i);
+            re += w * cr; im -= w * ci;
+            const double nr = cr * c - ci * s; ci = cr * s + ci * c; cr = nr;
+        }
+        mag.push_back ({ hz, std::sqrt (re * re + im * im) });
+    }
+    std::vector<std::pair<double, double>> pk;
+    for (size_t k = 1; k + 1 < mag.size(); ++k)
+        if (mag[k].second > mag[k - 1].second && mag[k].second >= mag[k + 1].second) pk.push_back ({ mag[k].second, mag[k].first });
+    std::sort (pk.rbegin(), pk.rend());
+    REQUIRE (pk.size() >= 2);
+    const double lo = std::min (pk[0].second, pk[1].second), hi = std::max (pk[0].second, pk[1].second);
+    INFO ("peaks " << pk[0].second << " and " << pk[1].second);
+    REQUIRE (lo == Approx (220.0 * std::pow (2.0, 4.0 / 12.0)).epsilon (0.01));
+    REQUIRE (hi == Approx (220.0 * std::pow (2.0, 7.0 / 12.0)).epsilon (0.01));
+}
+
 TEST_CASE ("Voice Morph: every factory preset loads and plays finite")
 {
     Proc pr;

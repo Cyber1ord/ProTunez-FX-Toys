@@ -4,14 +4,18 @@
 // WSOLA, Verhelst and Roelands 1993); unvoiced sounds and attacks bypass PSOLA to the delayed input. With Link off, Formant is a separate stage: the cepstral true envelope of the
 // voice (Envelope.h) is warped by 2^(Formant/12) and applied as a linear-phase FIR; with Link on, grains are read faster
 // or slower ("a sample speeding up").
+// MIDI: up to 4 held keys play 4 PSOLA voices that share the analysis marks (equal power, 1/sqrt(k)); Robot with a key held
+// is a 20-band channel vocoder (Vocoder.h) with a PolyBLEP saw carrier on the held notes.
 #pragma once
 
 #include "Analog.h"
 #include "Common.h"
 #include "Envelope.h"
+#include "Vocoder.h"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdint>
 #include <vector>
 
 namespace ptfx
@@ -25,6 +29,7 @@ public:
     static constexpr int kRobotRootNote = 72;    // C5, one octave above middle C: the Robot note at Pitch 0
     static constexpr int kMidiIntervalRoot = 60; // middle C = "no shift" for MIDI intervals
     static constexpr int kMaxGrains = 20;
+    static constexpr int kMaxVoices = 4;         // chord voices (Ruling 8)
     static constexpr float kMaxRatio = 4.0f;     // shifts are clamped to 0.25..4 (+-24 st)
 
     struct Params
@@ -336,9 +341,17 @@ public:
         driveSm.prepare (sr, 20.0f);
         mixSm.prepare (sr, 20.0f);
         idSm.prepare (sr, 30.0f);
-        logHSm.prepare (sr, 2.0f); // the period now comes from the marks, which lead the detector; a slower smoother lags vibrato
-        logFSm.prepare (sr, 20.0f);
+        for (auto& v : voices)
+        {
+            v.logHSm.prepare (sr, 2.0f); // the period now comes from the marks, which lead the detector; a slower smoother lags vibrato
+            v.logFSm.prepare (sr, 20.0f);
+            v.gSm.prepare (sr, 20.0f);
+        }
         logASm.prepare (sr, 20.0f);
+        vocSm.prepare (sr, 20.0f);
+        vocAlphaSm.prepare (sr, 20.0f);
+        voc.prepare (sr);
+        voc.setNotes (active, numActive); // keys held across a sample-rate change stay held
 
         for (int i = 0; i <= 1024; ++i) hann[(size_t) i] = 0.5f * (1.0f + std::cos (kPi * ((float) i / 512.0f - 1.0f)));
         det.prepare (sr);
@@ -367,7 +380,6 @@ public:
         sinceDesign = 0;
         hopHead = hopCount = 0;
         lastHops = 0;
-        lastS = -1.0e18;
         for (auto& f : dcIn) f.reset();
         detHP.reset();
         for (auto& t : tube) t.reset();
@@ -379,14 +391,14 @@ public:
         std::fill (std::begin (decRing), std::end (decRing), 0.0f);
         numOnsets = 0;
         bLast = 0.0f;
-        numGrains = 0;
+        for (auto& v : voices) { v.numGrains = 0; v.alive = false; v.nextSynth = 0.0; v.lastS = -1.0e18; }
+        voc.reset();
+        vocRunning = false;
         now = 0.0;
-        nextSynth = 0.0;
         marks[0] = { 0.0, (float) (0.01 * sr) };
         markHead = 0;
         markCount = 1;
         curP = synP = (float) (0.01 * sr);
-        ratioIsOne = true;
         driveSm.snap (p.drive);
         mixSm.snap (p.mix);
         snapPending = true;
@@ -432,54 +444,22 @@ public:
             // 3. analysis marks, one every tracked period, each moved to the best waveform match (voiced only)
             updateMarks();
 
-            // 4. synthesis: schedule grains at the output spacing
-            const float f = std::exp2 (logFSm.next()), H = std::exp2 (logHSm.next());
-            const float L = std::exp2 (logPSm.next()) / f;
+            // 4. synthesis: every voice schedules and sums its own grains (marks are shared, grain pools are not)
             const double tOut = now - (double) lookahead; // the output time being produced; its input time is the same number
-            if (ratioIsOne)
+            const float Pout = std::exp2 (logPSm.next());
+            float accL = 0.0f, accR = 0.0f;
+            for (auto& v : voices)
             {
-                // Mark-locked synthesis: one grain per mark, centred on it, so the delay is exactly the look-ahead.
-                for (int guard = 0; guard < 4; ++guard)
-                {
-                    int idx = -1;
-                    for (int k = markCount - 1; k >= 0; --k)
-                    {
-                        const int j = (markHead - k + kMaxMarks) % kMaxMarks;
-                        if (marks[j].pos > lastS + 1.0e-6 && marks[j].pos >= tOut - (double) L) { idx = j; break; }
-                    }
-                    if (idx < 0 || tOut < marks[idx].pos - (double) L) break;
-                    spawn (marks[idx].pos, L, f, idx);
-                    nextSynth = std::max (nextSynth, marks[idx].pos + (double) H);
-                }
+                if (v.note < 0 && &v != &voices[kSlots]) continue;
+                const bool run = v.on || v.gSm.get() > 1.0e-4f;
+                if (! run) { v.alive = false; v.numGrains = 0; continue; }
+                if (! v.alive) { v.alive = true; v.numGrains = 0; v.nextSynth = tOut; v.lastS = -1.0e18; }
+                const float g = v.gSm.next();
+                float vl = 0.0f, vr = 0.0f;
+                synthesise (v, tOut, Pout, vl, vr);
+                accL += g * vl;
+                accR += g * vr;
             }
-            // also the fallback when a mark of a low voice is not ready in time: a grain from the nearest usable mark
-            for (int guard = 0; guard < 4 && tOut >= nextSynth - (double) L; ++guard)
-            {
-                spawn (nextSynth, L, f, -1);
-                nextSynth += (double) H;
-            }
-
-            float accL = 0.0f, accR = 0.0f, sumW = 0.0f;
-            for (int gi = 0; gi < numGrains;)
-            {
-                const Grain& g = grains[gi];
-                const double dt = tOut - g.centreOut;
-                const float u = (float) dt * g.invL;
-                if (u >= 1.0f) { grains[gi] = grains[--numGrains]; continue; }
-                if (u > -1.0f)
-                {
-                    const float pos = (u + 1.0f) * 512.0f;
-                    const int k = (int) pos;
-                    const float w = hann[(size_t) k] + (hann[(size_t) k + 1] - hann[(size_t) k]) * (pos - (float) k);
-                    const float delay = (float) (now - (g.centreIn + dt * (double) g.f) + 1.0);
-                    accL += w * hist[0].readFrac (delay);
-                    accR += w * hist[1].readFrac (delay);
-                    sumW += w;
-                }
-                ++gi;
-            }
-            if (sumW > 1.0f) { const float inv = 1.0f / sumW; accL *= inv; accR *= inv; } // exact overlap normalisation, never a boost
-
 
             // 5. identity cross-fade and mix
             float idW = idSm.next();
@@ -500,8 +480,21 @@ public:
             const float bt = p.mode == Mode::robot ? 0.0f : transientWeight (now - (double) lookahead);
             bLast = std::max (bv, bt);
             const float idEff = idW + (1.0f - idW) * bLast;
-            const float wetL = fir.process (0, idEff * idL + (1.0f - idEff) * accL);
-            const float wetR = fir.process (1, idEff * idR + (1.0f - idEff) * accR);
+            // 6c. vocoder (Robot with a key held): the whole PSOLA path fades out as the vocoder fades in; the vocoder joins after the
+            // FIR, fed with the voice delayed by latency(), so it sits where the PSOLA output would
+            float vg = vocSm.next();
+            if (std::fabs (vg - vocSm.getTarget()) < 1.0e-4f) { vocSm.snap (vocSm.getTarget()); vg = vocSm.getTarget(); }
+            float vo = 0.0f;
+            if (vg > 0.0f || vocSm.getTarget() > 0.0f)
+            {
+                vocRunning = true;
+                voc.setFormant (std::exp2 (vocAlphaSm.next()));
+                vo = vg * voc.process (0.5f * (hist[0].read (lookahead + firDelay + 1) + hist[1].read (lookahead + firDelay + 1)));
+            }
+            else if (vocRunning) { vocRunning = false; voc.clearFilters(); }
+            const float keep = 1.0f - vg;
+            const float wetL = fir.process (0, keep * (idEff * idL + (1.0f - idEff) * accL)) + vo;
+            const float wetR = fir.process (1, keep * (idEff * idR + (1.0f - idEff) * accR)) + vo;
             const float dryL = dryLine[0].read (lookahead + firDelay + 1), dryR = dryLine[1].read (lookahead + firDelay + 1);
             left[i] = dryL + m * (wetL - dryL);
             right[i] = dryR + m * (wetR - dryR);
@@ -531,8 +524,19 @@ public:
     }
     void noteOff (int note) { removeNote (note); publishNote(); }
     void allNotesOff() { numNotes = 0; publishNote(); }
-    int currentNote() const { return heldNote.load (std::memory_order_relaxed); }
+    /** The newest held key (0..127), -1 when none (from the published set, so the screen can call it). */
+    int currentNote() const
+    {
+        const std::uint32_t packed = packedNotes.load (std::memory_order_relaxed);
+        for (int i = kMaxVoices - 1; i >= 0; --i)
+            if (((packed >> (8 * i)) & 0xFFu) != 0xFFu) return (int) ((packed >> (8 * i)) & 0xFFu);
+        return -1;
+    }
     int droppedGrains() const { return dropped; }
+    /** Up to 4 held keys (the last 4 pressed, oldest first), one byte each, 0xFF = none. One relaxed atomic load. */
+    std::uint32_t heldNotesPacked() const { return packedNotes.load (std::memory_order_relaxed); }
+    /** Robot with MIDI on and a key held: the voice drives the vocoder instead of the PSOLA monotone. */
+    bool vocoderActive() const { return p.mode == Mode::robot && p.midi && numNotes > 0; }
 
     /** Nearest note (MIDI number) of the scale in the key; ties go up. */
     static int snapToScale (float midi, int key, Scale scale)
@@ -571,6 +575,22 @@ private:
     struct Mark { double pos; float P; };
     struct Hop { double centre; float P, conf; bool voiced; };
     struct Grain { double centreOut, centreIn; float invL, f; };
+    /** One PSOLA synthesis voice: its own grain pool, synthesis clock and smoothers; marks, bypass and FIR are shared.
+        Slots 0..kSlots-1 play held notes; slot kSlots is the Pitch-knob voice (no key held). */
+    struct Voice
+    {
+        int note = -1;            // MIDI note of a note slot (-1 free)
+        bool held = false;        // the note is in the active set (the last kMaxVoices held keys)
+        bool on = false;          // wants to be heard through PSOLA (sets the gain target)
+        bool alive = false;       // running (its grains and clock are valid)
+        bool ratioIsOne = true;
+        float ratio = 1.0f;
+        Smoothed gSm, logHSm, logFSm;
+        Grain grains[kMaxGrains];
+        int numGrains = 0;
+        double nextSynth = 0.0, lastS = -1.0e18;
+    };
+    static constexpr int kSlots = 2 * kMaxVoices; // 4 active notes plus the ones still fading out
 
     Params p;
     double sr = 44100.0;
@@ -599,20 +619,22 @@ private:
     std::vector<float> hann = std::vector<float> (1025, 0.0f);
     Mark marks[kMaxMarks];
     int markHead = 0, markCount = 0;
-    Grain grains[kMaxGrains];
-    int numGrains = 0, dropped = 0, tick = 0;
-    double now = 0.0, nextSynth = 0.0;
+    Voice voices[kSlots + 1];
+    int dropped = 0, tick = 0;
+    double now = 0.0;
     float curP = 480.0f, synP = 480.0f;
-    bool ratioIsOne = true;
+    ChannelVocoder voc;
+    Smoothed vocSm, vocAlphaSm;
+    bool vocRunning = false;
     static constexpr int kHopRing = 64;
     Hop hops[kHopRing];
     int hopHead = 0, hopCount = 0;
     unsigned long lastHops = 0;
-    double lastS = -1.0e18;
     bool firstParams = true, snapPending = true;
     int notes[kMaxNotes] {};
     int numNotes = 0;
-    std::atomic<int> heldNote { -1 };
+    int active[kMaxVoices] {}, numActive = 0; // the last kMaxVoices held keys, oldest first
+    std::atomic<std::uint32_t> packedNotes { 0xFFFFFFFFu };
 
     void removeNote (int note)
     {
@@ -621,7 +643,43 @@ private:
             if (notes[i] != note) notes[k++] = notes[i];
         numNotes = k;
     }
-    void publishNote() { heldNote.store (numNotes > 0 ? notes[numNotes - 1] : -1, std::memory_order_relaxed); }
+
+    /** Called after every change of the held keys (audio thread, between blocks): new active set, voice slots, vocoder notes,
+        and one relaxed atomic store for the screen. */
+    void publishNote()
+    {
+        numActive = std::min (numNotes, kMaxVoices);
+        std::uint32_t packed = 0xFFFFFFFFu;
+        for (int i = 0; i < numActive; ++i)
+        {
+            active[i] = notes[numNotes - numActive + i];
+            packed = (packed & ~(0xFFu << (8 * i))) | ((std::uint32_t) active[i] << (8 * i));
+        }
+        for (int i = 0; i < kSlots; ++i)
+        {
+            Voice& v = voices[i];
+            v.held = false;
+            if (v.note >= 0 && ! v.alive) v.note = -1;
+        }
+        for (int a = 0; a < numActive; ++a)
+        {
+            Voice* slot = nullptr;
+            for (int i = 0; i < kSlots; ++i) if (voices[i].note == active[a]) { slot = &voices[i]; break; } // a key that stays keeps its slot
+            if (slot == nullptr)
+                for (int i = 0; i < kSlots; ++i) if (voices[i].note < 0) { slot = &voices[i]; break; }
+            if (slot == nullptr) // every slot is fading out: take the quietest
+            {
+                slot = &voices[0];
+                for (int i = 0; i < kSlots; ++i) if (! voices[i].held && (slot->held || voices[i].gSm.get() < slot->gSm.get())) slot = &voices[i];
+                slot->alive = false;
+            }
+            if (slot->note != active[a]) { slot->note = active[a]; slot->alive = false; slot->gSm.snap (0.0f); }
+            slot->held = true;
+        }
+        voc.setNotes (active, numActive);
+        packedNotes.store (packed, std::memory_order_relaxed);
+        tick = 0; // recompute the voice targets at the next sample
+    }
 
     void addMark (double pos, float period)
     {
@@ -786,12 +844,63 @@ private:
         return std::fabs (value / (double) reference - 1.0) < 0.12 ? (float) value : 0.0f;
     }
 
+    /** One sample of one voice: schedules its grains at its output spacing, then sums the ones that overlap tOut. */
+    void synthesise (Voice& v, double tOut, float Pout, float& accL, float& accR)
+    {
+        const float f = std::exp2 (v.logFSm.next()), H = std::exp2 (v.logHSm.next());
+        const float L = Pout / f;
+        if (v.ratioIsOne)
+        {
+            // Mark-locked synthesis: one grain per mark, centred on it, so the delay is exactly the look-ahead.
+            for (int guard = 0; guard < 4; ++guard)
+            {
+                int idx = -1;
+                for (int k = markCount - 1; k >= 0; --k)
+                {
+                    const int j = (markHead - k + kMaxMarks) % kMaxMarks;
+                    if (marks[j].pos > v.lastS + 1.0e-6 && marks[j].pos >= tOut - (double) L) { idx = j; break; }
+                }
+                if (idx < 0 || tOut < marks[idx].pos - (double) L) break;
+                spawn (v, marks[idx].pos, L, f, idx);
+                v.nextSynth = std::max (v.nextSynth, marks[idx].pos + (double) H);
+            }
+        }
+        // also the fallback when a mark of a low voice is not ready in time: a grain from the nearest usable mark
+        for (int guard = 0; guard < 4 && tOut >= v.nextSynth - (double) L; ++guard)
+        {
+            spawn (v, v.nextSynth, L, f, -1);
+            v.nextSynth += (double) H;
+        }
+
+        float sumW = 0.0f;
+        accL = accR = 0.0f;
+        for (int gi = 0; gi < v.numGrains;)
+        {
+            const Grain& g = v.grains[gi];
+            const double dt = tOut - g.centreOut;
+            const float u = (float) dt * g.invL;
+            if (u >= 1.0f) { v.grains[gi] = v.grains[--v.numGrains]; continue; }
+            if (u > -1.0f)
+            {
+                const float pos = (u + 1.0f) * 512.0f;
+                const int k = (int) pos;
+                const float w = hann[(size_t) k] + (hann[(size_t) k + 1] - hann[(size_t) k]) * (pos - (float) k);
+                const float delay = (float) (now - (g.centreIn + dt * (double) g.f) + 1.0);
+                accL += w * hist[0].readFrac (delay);
+                accR += w * hist[1].readFrac (delay);
+                sumW += w;
+            }
+            ++gi;
+        }
+        if (sumW > 1.0f) { const float inv = 1.0f / sumW; accL *= inv; accR *= inv; } // exact overlap normalisation, never a boost
+    }
+
     /** Starts a grain centred on output time s. `lockedMark` >= 0 forces that mark (mark-locked synthesis); otherwise the mark
         nearest s among those whose whole read range is already recorded, else the oldest. */
-    void spawn (double s, float L, float f, int lockedMark)
+    void spawn (Voice& v, double s, float L, float f, int lockedMark)
     {
-        lastS = s;
-        if (numGrains >= kMaxGrains) { ++dropped; return; }
+        v.lastS = s;
+        if (v.numGrains >= kMaxGrains) { ++dropped; return; }
         int idx = lockedMark;
         if (idx < 0)
         {
@@ -807,7 +916,7 @@ private:
             }
         }
         const Mark& a = marks[idx];
-        grains[numGrains++] = { s, a.pos, 1.0f / L, f };
+        v.grains[v.numGrains++] = { s, a.pos, 1.0f / L, f };
     }
 
     /** Once per hop: envelope of the mono voice centred on the input time being filtered (now - look-ahead), then the next
@@ -853,50 +962,70 @@ private:
         bypSm.setTarget (unvoicedW);
         logPSm.setTarget (std::log2 (P));
 
-        const int note = currentNote();
-        const bool useMidi = p.midi && note >= 0;
-        const float semis = (useMidi && p.mode != Mode::robot) ? (float) clampv (note - kMidiIntervalRoot, -24, 24) : p.pitch;
+        // Who plays: a chord of PSOLA voices (Transpose / Quantize with MIDI and keys), the vocoder (Robot with MIDI and keys),
+        // or the one Pitch-knob voice.
+        const bool robot = p.mode == Mode::robot;
+        const bool keys = p.midi && numActive > 0;
+        const bool chord = keys && ! robot;
+        const bool vocoder = keys && robot;
+        vocSm.setTarget (vocoder ? 1.0f : 0.0f);
+        vocAlphaSm.setTarget (p.link ? 0.0f : std::log2 (clampv (std::exp2 (p.formant / 12.0f), 0.5f, 2.0f))); // Link: the voice's formants stay (nothing to follow)
 
-        float ratio;
-        if (! voiced)
-            ratio = p.mode == Mode::robot ? 1.0f : std::exp2 (semis / 12.0f);
-        else if (p.mode == Mode::transpose)
-            ratio = std::exp2 (semis / 12.0f);
-        else
+        const float midi = voiced ? 69.0f + 12.0f * std::log2 ((float) sr / (440.0f * P)) : 0.0f;
+        auto ratioOf = [&] (float semis, bool knob)
         {
-            float hz;
-            if (p.mode == Mode::quantize)
+            float r;
+            if (! voiced) r = (knob && robot) ? 1.0f : std::exp2 (semis / 12.0f);
+            else if (p.mode == Mode::transpose) r = std::exp2 (semis / 12.0f);
+            else if (p.mode == Mode::quantize) r = P * midiToHz ((float) snapToScale (midi + semis, p.key, p.scale)) / (float) sr;
+            else r = P * midiToHz ((float) kRobotRootNote + p.pitch) / (float) sr;
+            return clampv (r, 1.0f / kMaxRatio, kMaxRatio);
+        };
+
+        const int total = chord ? numActive : 1;
+        const float chordGain = 1.0f / std::sqrt ((float) std::max (1, total)); // Ruling 8: equal power for incoherent voices
+        float meanLogRatio = 0.0f;
+        int counted = 0;
+        for (int i = 0; i <= kSlots; ++i)
+        {
+            Voice& v = voices[i];
+            const bool knob = i == kSlots;
+            if (! knob && v.note < 0) continue;
+            v.on = knob ? (! chord && ! (vocoder && vocSm.get() > 0.9999f)) : (chord && v.held);
+            v.gSm.setTarget (v.on ? (knob ? 1.0f : chordGain) : 0.0f);
+            const float semis = knob ? p.pitch : (float) clampv (v.note - kMidiIntervalRoot, -24, 24);
+            v.ratio = ratioOf (semis, knob);
+            v.ratioIsOne = std::fabs (v.ratio - 1.0f) < 1.0e-6f;
+            // Link on: grains are read at the pitch ratio. Link off: grains keep the envelope (f = 1) and the envelope stage moves it.
+            const float f = p.link ? clampv (v.ratio, 0.25f, 4.0f) : 1.0f;
+            v.logHSm.setTarget (std::log2 (P / v.ratio));
+            v.logFSm.setTarget (std::log2 (f));
+            if (v.on) { meanLogRatio += std::log2 (v.ratio); ++counted; }
+            if (! v.alive || snapPending)
             {
-                const float midi = 69.0f + 12.0f * std::log2 ((float) sr / (440.0f * P));
-                hz = midiToHz ((float) snapToScale (midi + semis, p.key, p.scale));
+                v.logHSm.snap (v.logHSm.getTarget());
+                v.logFSm.snap (v.logFSm.getTarget());
+                if (snapPending) v.gSm.snap (v.gSm.getTarget());
             }
-            else
-                hz = midiToHz (useMidi ? (float) note : (float) kRobotRootNote + p.pitch);
-            ratio = P * hz / (float) sr;
         }
-        ratio = clampv (ratio, 1.0f / kMaxRatio, kMaxRatio);
-        ratioIsOne = std::fabs (ratio - 1.0f) < 1.0e-6f;
+        if (counted > 0) meanLogRatio /= (float) counted;
 
-        const float formantEff = p.link ? 12.0f * std::log2 (ratio) : p.formant;
-        // Link on: grains are read at the pitch ratio. Link off: grains keep the envelope (f = 1) and the envelope stage moves it.
-        const float f = p.link ? clampv (std::exp2 (formantEff / 12.0f), 0.25f, 4.0f) : 1.0f;
-        // Link on: the envelope stage follows the bypassed (unvoiced / transient) part, alpha = ratio^b (Ruling 7)
-        const float alpha = p.link ? clampv (std::exp2 (std::log2 (ratio) * bLast), 0.5f, 2.0f) : clampv (std::exp2 (p.formant / 12.0f), 0.5f, 2.0f);
+        // Link on: the shared envelope stage follows the bypassed (unvoiced / transient) part, alpha = ratio^b (Ruling 7); with a chord
+        // the mean of the voices' ratios (one filter serves them all)
+        const float alpha = p.link ? clampv (std::exp2 (meanLogRatio * bLast), 0.5f, 2.0f) : clampv (std::exp2 (p.formant / 12.0f), 0.5f, 2.0f);
         // Formant alone no longer leaves the identity path: the envelope stage does it (Ruling A2).
-        const bool identity = p.mode == Mode::transpose && std::fabs (semis) < 0.005f;
+        const bool identity = p.mode == Mode::transpose && ! chord && std::fabs (p.pitch) < 0.005f;
 
-        logHSm.setTarget (std::log2 (P / ratio));
-        logFSm.setTarget (std::log2 (f));
         logASm.setTarget (std::log2 (alpha));
         idSm.setTarget (identity ? 1.0f : 0.0f);
         if (snapPending)
         {
-            logHSm.snap (logHSm.getTarget());
-            logFSm.snap (logFSm.getTarget());
             logASm.snap (logASm.getTarget());
             idSm.snap (idSm.getTarget());
             bypSm.snap (bypSm.getTarget());
             logPSm.snap (logPSm.getTarget());
+            vocSm.snap (vocSm.getTarget());
+            vocAlphaSm.snap (vocAlphaSm.getTarget());
             snapPending = false;
         }
     }
