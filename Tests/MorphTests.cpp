@@ -1,0 +1,600 @@
+// Tests for the Voice Morph engine (pitch, formant, quantize, robot, drive, MIDI). No JUCE needed.
+#include "../Source/DSP/Analog.h"
+#include "../Source/DSP/Morph.h"
+#include <algorithm>
+#include <catch2/catch_approx.hpp>
+#include <catch2/catch_test_macros.hpp>
+#include <chrono>
+#include <cmath>
+#include <functional>
+#include <vector>
+
+using namespace ptfx;
+using Catch::Approx;
+
+namespace
+{
+constexpr double kSr = 48000.0;
+constexpr int kBlock = 256;
+constexpr double kTwoPi = 6.283185307179586;
+
+struct Stereo
+{
+    std::vector<float> l, r;
+    explicit Stereo (int n) : l ((size_t) n, 0.0f), r ((size_t) n, 0.0f) {}
+};
+
+/** Processes in 256-sample blocks; `before` (if given) is called with the first sample index of each block. */
+void run (Effect& fx, Stereo& s, const std::function<void (size_t)>& before = {})
+{
+    for (size_t i = 0; i < s.l.size(); i += kBlock)
+    {
+        const int n = (int) std::min ((size_t) kBlock, s.l.size() - i);
+        if (before) before (i);
+        fx.process (s.l.data() + i, s.r.data() + i, n);
+    }
+}
+
+Stereo sineFs (int n, float hz, float amp, double sr)
+{
+    Stereo s (n);
+    for (int i = 0; i < n; ++i)
+        s.l[(size_t) i] = s.r[(size_t) i] = amp * (float) std::sin (kTwoPi * (double) hz * i / sr);
+    return s;
+}
+
+/** Voice-like tone: harmonics of f0 under two formant humps (700 and 1200 Hz), peak 0.3. */
+Stereo vowel (int n, float f0, double sr)
+{
+    std::vector<double> a;
+    for (int k = 1; (double) k * f0 < 6000.0; ++k)
+    {
+        const double hz = (double) k * f0;
+        const double e1 = (hz - 700.0) / 150.0, e2 = (hz - 1200.0) / 200.0;
+        a.push_back (std::exp (-e1 * e1) + 0.6 * std::exp (-e2 * e2) + 0.05);
+    }
+    Stereo s (n);
+    double pk = 0.0;
+    for (int i = 0; i < n; ++i)
+    {
+        double y = 0.0;
+        for (size_t k = 0; k < a.size(); ++k) y += a[k] * std::sin (kTwoPi * (double) (k + 1) * f0 * i / sr);
+        s.l[(size_t) i] = (float) y;
+        pk = std::max (pk, std::fabs (y));
+    }
+    const float g = (float) (0.3 / pk);
+    for (int i = 0; i < n; ++i) s.l[(size_t) i] *= g, s.r[(size_t) i] = s.l[(size_t) i];
+    return s;
+}
+
+Stereo whiteFs (int n, float amp, double)
+{
+    Stereo s (n);
+    NoiseSource ns;
+    for (int i = 0; i < n; ++i) s.l[(size_t) i] = s.r[(size_t) i] = amp * ns.white();
+    return s;
+}
+
+Stereo squareFs (int n, double)
+{
+    Stereo s (n);
+    for (int i = 0; i < n; ++i) s.l[(size_t) i] = s.r[(size_t) i] = ((i / 50) % 2 == 0) ? 1.0f : -1.0f;
+    return s;
+}
+
+Stereo dcFs (int n, float v)
+{
+    Stereo s (n);
+    std::fill (s.l.begin(), s.l.end(), v);
+    std::fill (s.r.begin(), s.r.end(), v);
+    return s;
+}
+
+float zeroCrossHz (const std::vector<float>& v, size_t from, size_t to, double sr)
+{
+    double first = 0.0, last = 0.0;
+    int count = 0;
+    for (size_t i = from + 1; i < to; ++i)
+        if (v[i - 1] < 0.0f && v[i] >= 0.0f)
+        {
+            const double t = (double) (i - 1) + (double) (-v[i - 1]) / (double) (v[i] - v[i - 1]);
+            if (count == 0) first = t;
+            last = t;
+            ++count;
+        }
+    if (count < 3) return 0.0f;
+    return (float) ((double) (count - 1) / (last - first) * sr);
+}
+
+/** Median over 2048-sample frames (hop 1024) of a YIN-style estimate, lags sr/1000 .. sr/50. */
+float yinHz (const std::vector<float>& v, size_t from, size_t to, double sr)
+{
+    constexpr int frame = 2048, hop = 1024;
+    const int tmin = std::max (2, (int) (sr / 1000.0)), tmax = std::min ((int) (sr / 50.0), frame / 2);
+    const int w = frame - tmax;
+    std::vector<float> est;
+    std::vector<double> d ((size_t) tmax + 2), cm ((size_t) tmax + 2);
+    for (size_t s = from; s + frame <= to; s += hop)
+    {
+        double run = 0.0;
+        cm[0] = 1.0;
+        for (int tau = 1; tau <= tmax; ++tau)
+        {
+            double acc = 0.0;
+            for (int j = 0; j < w; ++j)
+            {
+                const double x = (double) v[s + (size_t) j] - (double) v[s + (size_t) (j + tau)];
+                acc += x * x;
+            }
+            d[(size_t) tau] = acc;
+            run += acc;
+            cm[(size_t) tau] = run > 0.0 ? acc * tau / run : 1.0;
+        }
+        for (int tau = tmin; tau < tmax; ++tau)
+            if (cm[(size_t) tau] < 0.1)
+            {
+                while (tau + 1 < tmax && cm[(size_t) tau + 1] < cm[(size_t) tau]) ++tau;
+                const double a = cm[(size_t) tau - 1], b = cm[(size_t) tau], c = cm[(size_t) tau + 1];
+                const double den = a - 2.0 * b + c;
+                const double off = std::fabs (den) > 1e-12 ? 0.5 * (a - c) / den : 0.0;
+                est.push_back ((float) (sr / ((double) tau + off)));
+                break;
+            }
+    }
+    if (est.empty()) return 0.0f;
+    std::sort (est.begin(), est.end());
+    return est[est.size() / 2];
+}
+
+/** Spectral centre of gravity of the harmonics of f0 below 6 kHz (Hann frames of 4096 samples). */
+float harmonicCentroid (const std::vector<float>& v, float f0, size_t from, size_t to, double sr)
+{
+    constexpr int frame = 4096;
+    const int nh = (int) (6000.0 / f0);
+    std::vector<double> e ((size_t) nh + 1, 0.0);
+    int frames = 0;
+    for (size_t s = from; s + frame <= to; s += frame)
+    {
+        ++frames;
+        for (int k = 1; k <= nh; ++k)
+        {
+            double best = 0.0;
+            for (double detune : { 0.996, 1.0, 1.004 })
+            {
+                const double w = kTwoPi * (double) k * f0 * detune / sr;
+                double re = 0.0, im = 0.0, cr = 1.0, ci = 0.0;
+                const double sr_ = std::cos (w), si_ = std::sin (w);
+                for (int n = 0; n < frame; ++n)
+                {
+                    const double hann = 0.5 - 0.5 * std::cos (kTwoPi * n / frame);
+                    const double x = hann * (double) v[s + (size_t) n];
+                    re += x * cr;
+                    im -= x * ci;
+                    const double nr = cr * sr_ - ci * si_;
+                    ci = cr * si_ + ci * sr_;
+                    cr = nr;
+                }
+                best = std::max (best, re * re + im * im);
+            }
+            e[(size_t) k] += best;
+        }
+    }
+    double num = 0.0, den = 0.0;
+    for (int k = 1; k <= nh; ++k) { num += (double) k * f0 * e[(size_t) k]; den += e[(size_t) k]; }
+    (void) frames;
+    return den > 0.0 ? (float) (num / den) : 0.0f;
+}
+
+float level (const std::vector<float>& v, float f, size_t from, size_t to, double sr)
+{
+    const double w = kTwoPi * f / sr, c = 2.0 * std::cos (w);
+    double s1 = 0, s2 = 0;
+    for (size_t i = from; i < to; ++i) { const double s0 = v[i] + c * s1 - s2; s2 = s1; s1 = s0; }
+    return (float) (2.0 * std::sqrt (std::max (0.0, s1 * s1 + s2 * s2 - c * s1 * s2)) / (double) (to - from));
+}
+
+float thd (const std::vector<float>& v, float f, size_t from, double sr)
+{
+    double h = 0;
+    for (int k = 2; k <= 7; ++k) { const float x = level (v, f * (float) k, from, v.size(), sr); h += (double) x * x; }
+    return (float) std::sqrt (h) / level (v, f, from, v.size(), sr);
+}
+
+float rms (const std::vector<float>& v, size_t a, size_t b)
+{
+    double e = 0;
+    for (size_t i = a; i < b; ++i) e += (double) v[i] * v[i];
+    return (float) std::sqrt (e / (double) (b - a));
+}
+
+float peak (const std::vector<float>& v, size_t from = 0)
+{
+    float p = 0.0f;
+    for (size_t i = from; i < v.size(); ++i) p = std::max (p, std::fabs (v[i]));
+    return p;
+}
+
+float maxStep (const std::vector<float>& v)
+{
+    float m = 0.0f;
+    for (size_t i = 1; i < v.size(); ++i) m = std::max (m, std::fabs (v[i] - v[i - 1]));
+    return m;
+}
+
+bool allFinite (const Stereo& s)
+{
+    for (size_t i = 0; i < s.l.size(); ++i)
+        if (! std::isfinite (s.l[i]) || ! std::isfinite (s.r[i])) return false;
+    return true;
+}
+
+Morph::Params morphP() { return Morph::Params {}; }
+
+Stereo through (Morph::Params p, Stereo in, double sr = kSr)
+{
+    Morph m;
+    m.setParams (p);
+    m.prepare (sr, kBlock);
+    run (m, in);
+    return in;
+}
+
+size_t at (double seconds, double sr = kSr) { return (size_t) (seconds * sr); }
+} // namespace
+
+TEST_CASE ("Morph: the pitch detector finds 80 Hz to 1 kHz within 0.3 % at 44.1, 48 and 96 kHz and calls noise unvoiced")
+{
+    for (double sr : { 44100.0, 48000.0, 96000.0 })
+    {
+        const int n = (int) (0.5 * sr);
+        for (float hz : { 80.0f, 150.0f, 440.0f, 1000.0f })
+        {
+            Morph::PitchDetector det;
+            det.prepare (sr);
+            const auto s = sineFs (n, hz, 0.3f, sr);
+            for (float x : s.l) det.push (x);
+            INFO ("sr " << sr << " hz " << hz);
+            REQUIRE (det.voiced());
+            REQUIRE ((float) (sr / det.periodSamples()) == Approx (hz).epsilon (0.003));
+        }
+        Morph::PitchDetector det;
+        det.prepare (sr);
+        for (float x : whiteFs (n, 0.3f, sr).l) det.push (x);
+        INFO ("noise at sr " << sr);
+        REQUIRE_FALSE (det.voiced());
+        for (float x : sineFs (n, 220.0f, 0.3f, sr).l) det.push (x);
+        REQUIRE (det.voiced());
+        for (int i = 0; i < n; ++i) det.push (0.0f);
+        REQUIRE_FALSE (det.voiced());
+    }
+}
+
+TEST_CASE ("Morph: snapToScale picks the nearest note of the key and scale")
+{
+    using S = Morph::Scale;
+    REQUIRE (Morph::snapToScale (61.3f, 0, S::chromatic) == 61);
+    REQUIRE (Morph::snapToScale (61.5f, 0, S::chromatic) == 62);  // ties go up
+    REQUIRE (Morph::snapToScale (61.3f, 0, S::major) == 62);
+    REQUIRE (Morph::snapToScale (61.3f, 2, S::major) == 61);
+    REQUIRE (Morph::snapToScale (61.3f, 0, S::pentatonic) == 62); // C D E G A
+    REQUIRE (Morph::snapToScale (61.3f, 0, S::blues) == 60);      // C Eb F Gb G Bb
+    REQUIRE (Morph::snapToScale (61.3f, 0, S::minor) == 62);      // C D Eb F G Ab Bb
+    REQUIRE (Morph::snapToScale (63.3f, 0, S::wholeTone) == 64);  // C D E F# G# A#
+    REQUIRE (Morph::snapToScale (60.2f, 11, S::major) == 61);
+    REQUIRE (Morph::snapToScale (63.3f, 0, S::major) == 64);
+
+    const std::vector<std::vector<int>> intervals {
+        { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 }, { 0, 2, 4, 5, 7, 9, 11 }, { 0, 2, 3, 5, 7, 8, 10 },
+        { 0, 2, 4, 7, 9 },                         { 0, 3, 5, 6, 7, 10 },    { 0, 2, 4, 6, 8, 10 } };
+    REQUIRE ((int) intervals.size() == Morph::kNumScales);
+    for (int sc = 0; sc < Morph::kNumScales; ++sc)
+        for (int key = 0; key < 12; ++key)
+            for (float m = 48.0f; m < 84.0f; m += 0.37f)
+            {
+                const int n = Morph::snapToScale (m, key, (S) sc);
+                const int pc = ((n - key) % 12 + 12) % 12;
+                INFO ("scale " << sc << " key " << key << " midi " << m << " -> " << n);
+                REQUIRE (std::find (intervals[(size_t) sc].begin(), intervals[(size_t) sc].end(), pc) != intervals[(size_t) sc].end());
+                REQUIRE (std::fabs ((float) n - m) <= 3.0f);
+            }
+    for (int i = 0; i < Morph::kNumScales; ++i) REQUIRE (std::string (Morph::scaleName (i)).size() > 2);
+}
+
+TEST_CASE ("Morph: +12 and -12 semitones move a 440 Hz sine to 880 and 220 Hz")
+{
+    const auto in = sineFs (96000, 440.0f, 0.3f, kSr);
+    for (float st : { 12.0f, -12.0f })
+    {
+        auto p = morphP();
+        p.link = true;
+        p.pitch = st;
+        const auto out = through (p, in);
+        INFO ("pitch " << st);
+        REQUIRE (zeroCrossHz (out.l, at (0.5), at (1.5), kSr) == Approx (st > 0 ? 880.0f : 220.0f).epsilon (0.01));
+        REQUIRE (std::fabs (gainToDb (rms (out.l, at (0.5), at (1.5)) / rms (in.l, at (0.5), at (1.5)))) <= 1.5f);
+    }
+}
+
+TEST_CASE ("Morph: with Link off, Pitch moves a voice-like tone and keeps its formants")
+{
+    const auto in = vowel (96000, 150.0f, kSr);
+    auto p = morphP();
+    p.pitch = 12.0f;
+    const auto out = through (p, in);
+    REQUIRE (yinHz (out.l, at (0.5), at (1.5), kSr) == Approx (300.0f).epsilon (0.01));
+    const float cIn = harmonicCentroid (in.l, 150.0f, at (0.5), at (1.5), kSr);
+    const float cOut = harmonicCentroid (out.l, 300.0f, at (0.5), at (1.5), kSr);
+    INFO ("centroid in " << cIn << " out " << cOut);
+    REQUIRE (cOut == Approx (cIn).epsilon (0.15));
+}
+
+TEST_CASE ("Morph: Formant moves the formants and leaves the pitch unchanged")
+{
+    const auto in = vowel (96000, 150.0f, kSr);
+    const float cIn = harmonicCentroid (in.l, 150.0f, at (0.5), at (1.5), kSr);
+    auto up = morphP(), down = morphP();
+    up.formant = 6.0f;
+    down.formant = -6.0f;
+    const auto outUp = through (up, in), outDown = through (down, in);
+    REQUIRE (yinHz (outUp.l, at (0.5), at (1.5), kSr) == Approx (150.0f).epsilon (0.01));
+    REQUIRE (yinHz (outDown.l, at (0.5), at (1.5), kSr) == Approx (150.0f).epsilon (0.01));
+    const float cUp = harmonicCentroid (outUp.l, 150.0f, at (0.5), at (1.5), kSr);
+    const float cDown = harmonicCentroid (outDown.l, 150.0f, at (0.5), at (1.5), kSr);
+    INFO ("centroid in " << cIn << " +6 " << cUp << " -6 " << cDown);
+    REQUIRE (cUp > 1.2f * cIn);
+    REQUIRE (cDown < 0.85f * cIn);
+}
+
+TEST_CASE ("Morph: Link makes Formant follow Pitch")
+{
+    const auto in = vowel (96000, 150.0f, kSr);
+    const float cIn = harmonicCentroid (in.l, 150.0f, at (0.5), at (1.5), kSr);
+    const float target = 150.0f * std::pow (2.0f, 7.0f / 12.0f);
+    auto p = morphP();
+    p.pitch = 7.0f;
+    for (bool link : { true, false })
+    {
+        p.link = link;
+        const auto out = through (p, in);
+        const float f0 = yinHz (out.l, at (0.5), at (1.5), kSr);
+        INFO ("link " << link << " f0 " << f0);
+        REQUIRE (f0 == Approx (target).epsilon (0.01));
+        const float c = harmonicCentroid (out.l, f0, at (0.5), at (1.5), kSr);
+        INFO ("centroid in " << cIn << " out " << c);
+        if (link) REQUIRE (c > 1.3f * cIn);
+        else REQUIRE (c == Approx (cIn).epsilon (0.15));
+    }
+}
+
+TEST_CASE ("Morph: Quantize snaps to the nearest note of the chosen key and scale")
+{
+    struct Case { float inHz; int key; Morph::Scale scale; float pitch; float outHz; };
+    const std::vector<Case> cases {
+        { 450.0f, 0, Morph::Scale::chromatic, 0.0f, 440.00f },
+        { 282.0f, 0, Morph::Scale::chromatic, 0.0f, 277.18f },
+        { 282.0f, 0, Morph::Scale::major, 0.0f, 293.66f },
+        { 282.0f, 2, Morph::Scale::major, 0.0f, 277.18f },
+        { 282.0f, 0, Morph::Scale::blues, 0.0f, 261.63f },
+        { 282.0f, 0, Morph::Scale::major, 2.0f, 329.63f },
+    };
+    for (const auto& c : cases)
+    {
+        auto p = morphP();
+        p.mode = Morph::Mode::quantize;
+        p.link = true;
+        p.key = c.key;
+        p.scale = c.scale;
+        p.pitch = c.pitch;
+        const auto out = through (p, sineFs (96000, c.inHz, 0.3f, kSr));
+        INFO ("in " << c.inHz << " key " << c.key << " scale " << (int) c.scale << " pitch " << c.pitch);
+        REQUIRE (zeroCrossHz (out.l, at (0.5), at (1.5), kSr) == Approx (c.outHz).epsilon (0.01));
+    }
+}
+
+TEST_CASE ("Morph: Robot holds the voice on C5, moved by Pitch")
+{
+    auto p = morphP();
+    p.mode = Morph::Mode::robot;
+    p.link = true;
+    for (float hz : { 330.0f, 392.0f })
+        REQUIRE (zeroCrossHz (through (p, sineFs (96000, hz, 0.3f, kSr)).l, at (0.5), at (1.5), kSr) == Approx (523.25f).epsilon (0.01));
+    p.pitch = -12.0f;
+    REQUIRE (zeroCrossHz (through (p, sineFs (96000, 330.0f, 0.3f, kSr)).l, at (0.5), at (1.5), kSr) == Approx (261.63f).epsilon (0.01));
+}
+
+TEST_CASE ("Morph: MIDI notes play intervals in Transpose and set the note in Robot")
+{
+    {
+        auto p = morphP();
+        p.link = true;
+        p.midi = true;
+        Morph m;
+        m.setParams (p);
+        m.prepare (kSr, kBlock);
+        m.noteOn (67);
+        REQUIRE (m.currentNote() == 67);
+        auto s = sineFs (144000, 440.0f, 0.3f, kSr);
+        run (m, s, [&] (size_t i) { if (i >= at (1.5) && m.currentNote() >= 0) m.noteOff (67); });
+        REQUIRE (m.currentNote() == -1);
+        REQUIRE (zeroCrossHz (s.l, at (0.5), at (1.5), kSr) == Approx (659.26f).epsilon (0.01));
+        REQUIRE (zeroCrossHz (s.l, at (2.5), at (3.0), kSr) == Approx (440.0f).epsilon (0.01));
+    }
+    for (bool midi : { true, false })
+    {
+        auto p = morphP();
+        p.link = true;
+        p.mode = Morph::Mode::robot;
+        p.midi = midi;
+        Morph m;
+        m.setParams (p);
+        m.prepare (kSr, kBlock);
+        m.noteOn (60);
+        auto s = sineFs (96000, 330.0f, 0.3f, kSr);
+        run (m, s);
+        INFO ("midi " << midi);
+        REQUIRE (zeroCrossHz (s.l, at (0.5), at (1.5), kSr) == Approx (midi ? 261.63f : 523.25f).epsilon (0.01));
+    }
+}
+
+TEST_CASE ("Morph: Transpose 0 with Formant 0 is transparent")
+{
+    for (double sr : { 44100.0, 48000.0, 96000.0 })
+    {
+        const int n = (int) sr;
+        auto in = vowel (n, 150.0f, sr);
+        const auto tone = sineFs (n, 1000.0f, 0.1f, sr);
+        for (int i = 0; i < n; ++i) in.l[(size_t) i] += tone.l[(size_t) i], in.r[(size_t) i] = in.l[(size_t) i];
+        const auto out = through (morphP(), in, sr);
+        OnePoleHP hp;
+        hp.setCutoff (10.0f, sr);
+        float worst = 0.0f;
+        for (int i = 0; i < n; ++i)
+        {
+            const float ref = hp.process (in.l[(size_t) i]);
+            worst = std::max ({ worst, std::fabs (out.l[(size_t) i] - ref), std::fabs (out.r[(size_t) i] - ref) });
+        }
+        INFO ("sr " << sr << " worst " << worst);
+        REQUIRE (worst < 1e-6f);
+    }
+}
+
+TEST_CASE ("Morph: Drive adds tube harmonics and Drive 0 adds none")
+{
+    const auto in = sineFs (48000, 220.0f, 0.3f, kSr);
+    auto p = morphP();
+    const auto clean = through (p, in);
+    p.drive = 1.0f;
+    const auto hot = through (p, in);
+    const float thdClean = thd (clean.l, 220.0f, 24000, kSr), thdHot = thd (hot.l, 220.0f, 24000, kSr);
+    const float dB = gainToDb (rms (hot.l, 24000, 48000) / rms (in.l, 24000, 48000));
+    INFO ("thd clean " << thdClean << " hot " << thdHot << " level change " << dB << " dB");
+    REQUIRE (thdClean < 0.001f);
+    REQUIRE (thdHot > 0.03f);
+    REQUIRE (std::fabs (dB) <= 6.0f);
+}
+
+TEST_CASE ("Morph: Mix 0 gives back the input exactly and the engine reports 0 latency")
+{
+    REQUIRE (Morph().latency() == 0);
+    auto p = morphP();
+    p.mix = 0.0f;
+    p.pitch = 7.0f;
+    p.formant = -5.0f;
+    p.mode = Morph::Mode::robot;
+    p.drive = 1.0f;
+    const auto in = vowel (48000, 150.0f, kSr);
+    const auto out = through (p, in);
+    float worst = 0.0f;
+    for (size_t i = 0; i < in.l.size(); ++i)
+        worst = std::max ({ worst, std::fabs (out.l[i] - in.l[i]), std::fabs (out.r[i] - in.r[i]) });
+    REQUIRE (worst == 0.0f);
+}
+
+TEST_CASE ("Morph: noise and breaths stay bounded in every mode")
+{
+    const auto in = whiteFs (96000, 0.3f, kSr);
+    for (auto mode : { Morph::Mode::transpose, Morph::Mode::quantize, Morph::Mode::robot })
+        for (bool link : { false, true })
+        {
+            auto p = morphP();
+            p.mode = mode;
+            p.pitch = 5.0f;
+            p.link = link;
+            const auto out = through (p, in);
+            const float dB = gainToDb (rms (out.l, 0, out.l.size()) / rms (in.l, 0, in.l.size()));
+            INFO ("mode " << (int) mode << " link " << link << " level " << dB << " dB peak " << peak (out.l));
+            REQUIRE (allFinite (out));
+            REQUIRE (peak (out.l) < 4.0f);
+            REQUIRE (std::fabs (dB) <= 6.0f);
+        }
+}
+
+TEST_CASE ("Morph: changing Pitch and Mode while singing does not click")
+{
+    const auto in = vowel (144000, 150.0f, kSr);
+    auto out = in;
+    Morph m;
+    auto p = morphP();
+    m.setParams (p);
+    m.prepare (kSr, kBlock);
+    run (m, out, [&] (size_t i)
+    {
+        if (i >= at (2.0)) p.mode = Morph::Mode::robot;
+        else if (i >= at (1.0)) p.pitch = 7.0f;
+        m.setParams (p);
+    });
+    REQUIRE (allFinite (out));
+    INFO ("max step out " << maxStep (out.l) << " in " << maxStep (in.l));
+    REQUIRE (maxStep (out.l) < 2.0f * maxStep (in.l) + 0.02f);
+}
+
+TEST_CASE ("Morph: every mode processes 1 s of 48 kHz stereo in under 250 ms")
+{
+    double worstMs = 0.0;
+    for (auto mode : { Morph::Mode::transpose, Morph::Mode::quantize, Morph::Mode::robot })
+        for (bool link : { false, true })
+        {
+            auto p = morphP();
+            p.mode = mode;
+            p.link = link;
+            p.pitch = 12.0f;
+            p.formant = -12.0f;
+            p.drive = 1.0f;
+            p.mix = 0.5f;
+            Morph m;
+            m.setParams (p);
+            m.prepare (kSr, kBlock);
+            auto s = vowel (48000, 150.0f, kSr);
+            const auto t0 = std::chrono::steady_clock::now();
+            run (m, s);
+            const double ms = std::chrono::duration<double, std::milli> (std::chrono::steady_clock::now() - t0).count();
+            worstMs = std::max (worstMs, ms);
+            UNSCOPED_INFO ("mode " << (int) mode << " link " << link << ": " << ms << " ms, dropped " << m.droppedGrains());
+            REQUIRE (ms < 250.0);
+            REQUIRE (m.droppedGrains() == 0);
+        }
+    UNSCOPED_INFO ("worst " << worstMs << " ms");
+    WARN ("Morph CPU worst case " << worstMs << " ms per 1 s");
+}
+
+TEST_CASE ("Morph: every mode is silent, DC-free, finite and lets go at 44.1, 48 and 96 kHz")
+{
+    for (double sr : { 44100.0, 48000.0, 96000.0 })
+        for (auto mode : { Morph::Mode::transpose, Morph::Mode::quantize, Morph::Mode::robot })
+            for (int setting = 0; setting < 2; ++setting)
+            {
+                auto p = morphP();
+                p.mode = mode;
+                p.pitch = setting == 0 ? 12.0f : -12.0f;
+                p.formant = setting == 0 ? -12.0f : 12.0f;
+                p.link = setting == 1;
+                p.drive = setting == 0 ? 1.0f : 0.5f;
+                INFO ("sr " << sr << " mode " << (int) mode << " setting " << setting);
+                Morph m;
+                m.setParams (p);
+                m.prepare (sr, kBlock);
+                const int s1 = (int) sr;
+
+                auto a = Stereo (s1);
+                run (m, a);
+                REQUIRE (peak (a.l) < 1e-6f);
+                REQUIRE (peak (a.r) < 1e-6f);
+
+                auto b = squareFs (s1, sr);
+                run (m, b);
+                REQUIRE (allFinite (b));
+                REQUIRE (peak (b.l) < 4.0f);
+
+                auto c = dcFs (2 * s1, 0.5f);
+                run (m, c);
+                REQUIRE (allFinite (c));
+                double mean = 0.0;
+                for (int i = s1; i < 2 * s1; ++i) mean += c.l[(size_t) i];
+                REQUIRE (std::fabs (mean / s1) < 1e-3);
+
+                auto d = Stereo (s1);
+                run (m, d);
+                REQUIRE (peak (d.l, (size_t) s1 / 2) < 1e-6f);
+                REQUIRE (peak (d.r, (size_t) s1 / 2) < 1e-6f);
+            }
+}
