@@ -5,6 +5,7 @@
 #include "HeatParams.h"
 #include "MorphParams.h"
 #include "PlateParams.h"
+#include "TuneParams.h"
 
 namespace ptfx::params
 {
@@ -19,6 +20,7 @@ inline Layout createLayout()
     addEchoParams (L);
     addPlateParams (L);
     addMorphParams (L);
+    addTuneParams (L); // after Morph: appended, no host index moves
     return L;
 }
 } // namespace ptfx::params

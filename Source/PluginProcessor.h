@@ -5,6 +5,7 @@
 #include "DSP/Morph.h"
 #include <array>
 #include "DSP/Plate.h"
+#include "DSP/Tune.h"
 #include "EffectIds.h"
 #include "PresetManager.h"
 #include "UndoHistory.h"
@@ -59,6 +60,10 @@ public:
         return n;
     }
 
+    /** Tune's meter (relaxed atomics, any thread): the sung pitch minus the target note in cents, and the target note (-1 = none). */
+    struct TuneMeter { float cents; int target; };
+    TuneMeter getTuneMeter() const { return { tune.detectedCents(), tune.targetMidi() }; }
+
     /** Echo's custom rhythm pattern (from the Rhythm editor). Message thread only. */
     void setEchoPattern (const ptfx::RhythmPattern& p);
     ptfx::RhythmPattern getEchoPattern() const;
@@ -91,7 +96,7 @@ public:
 private:
     ptfx::Effect* engine (ptfx::EffectId e);
     void pushParams (ptfx::EffectId e);
-    void forEachMidiEngine (const juce::MidiMessage&);
+    void forEachMidiEngine (const juce::MidiMessage&); // engines other than Voice Morph that take MIDI (Tune)
     void runEffect (ptfx::EffectId e, float* l, float* r, int n);
     void processChunk (float* l, float* r, int n);
 
@@ -100,6 +105,7 @@ private:
     ptfx::Echo echo;
     ptfx::Plate plate;
     ptfx::Morph morph;
+    ptfx::Tune tune;
     ptfx::Crossfader fader;
     std::atomic<int> running { 0 };
     int pending = 0;

@@ -79,6 +79,28 @@ const std::vector<FactoryPreset> morph = {
     { "Creative", "Chipmunk", { { "morph_pitch", 12 }, { "morph_link", 1 } } },
 };
 
+// tune_scale: 0 Chromatic, 1 Major, 2 Minor, ... · tune_hsource: 0 Scale, 1 Chord, 2 Notes, 3 Fixed · tune_key: 0 C .. 11 B
+const std::vector<FactoryPreset> tune = {
+    { "Church Vocal", "Natural Lead (C Major)", { { "tune_key", 0 }, { "tune_scale", 1 }, { "tune_speed", 40 }, { "tune_natural", 70 } } },
+    { "Church Vocal", "Choir Thirds and Fifths", { { "tune_key", 0 }, { "tune_scale", 1 }, { "tune_speed", 40 }, { "tune_natural", 70 }, { "tune_hsource", 0 },
+                                                   { "tune_h1_on", 1 }, { "tune_h1_int", 2 }, { "tune_h1_level", -7 }, { "tune_h2_on", 1 }, { "tune_h2_int", 4 }, { "tune_h2_level", -8 },
+                                                   { "tune_hvary", 50 } } },
+    { "Podcast Voice", "Gentle Pitch Fix", { { "tune_scale", 0 }, { "tune_speed", 120 }, { "tune_natural", 80 }, { "tune_tol", 15 } } },
+    { "Podcast Voice", "Deeper Throat 115 %", { { "tune_correct", 0 }, { "tune_throat", 115 } } },
+    { "Choir", "Four-Part Chord (MIDI)", { { "tune_hsource", 1 }, { "tune_scale", 0 }, { "tune_speed", 60 }, { "tune_natural", 60 },
+                                           { "tune_h1_on", 1 }, { "tune_h1_int", 1 }, { "tune_h1_level", -8 }, { "tune_h2_on", 1 }, { "tune_h2_int", 2 }, { "tune_h2_level", -8 },
+                                           { "tune_h3_on", 1 }, { "tune_h3_int", -1 }, { "tune_h3_level", -8 }, { "tune_h4_on", 1 }, { "tune_h4_int", -2 }, { "tune_h4_level", -8 },
+                                           { "tune_hvary", 50 } } },
+    { "Choir", "Unison Doubles", { { "tune_hsource", 3 }, { "tune_scale", 0 }, { "tune_speed", 80 }, { "tune_natural", 70 },
+                                   { "tune_h1_on", 1 }, { "tune_h1_int", 0 }, { "tune_h1_level", -9 }, { "tune_h2_on", 1 }, { "tune_h2_int", 0 }, { "tune_h2_level", -9 },
+                                   { "tune_hvary", 70 } } },
+    { "Music", "Hard Tune Chromatic", { { "tune_scale", 0 }, { "tune_speed", 0 }, { "tune_natural", 0 } } },
+    { "Music", "Pop Fix Minor", { { "tune_key", 9 }, { "tune_scale", 2 }, { "tune_speed", 15 }, { "tune_natural", 30 } } },
+    { "Creative", "Small Throat 80 %", { { "tune_correct", 0 }, { "tune_throat", 80 } } },
+    { "Creative", "Octave Stack", { { "tune_hsource", 3 }, { "tune_scale", 0 }, { "tune_speed", 40 }, { "tune_natural", 60 },
+                                    { "tune_h1_on", 1 }, { "tune_h1_int", 12 }, { "tune_h1_level", -8 }, { "tune_h2_on", 1 }, { "tune_h2_int", -12 }, { "tune_h2_level", -8 } } },
+};
+
 const std::vector<FactoryPreset> none;
 } // namespace
 
@@ -90,7 +112,8 @@ const std::vector<FactoryPreset>& factoryPresets (EffectId e)
         case EffectId::echo:  return echo;
         case EffectId::plate: return plate;
         case EffectId::morph: return morph;
-        case EffectId::wider: case EffectId::filter: case EffectId::crystal: case EffectId::space:
+        case EffectId::tune:  return tune;
+        case EffectId::wider: case EffectId::filter: case EffectId::crystal: case EffectId::space: case EffectId::freeze:
         default:              return none;
     }
 }

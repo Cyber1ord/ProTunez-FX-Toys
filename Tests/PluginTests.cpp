@@ -48,7 +48,7 @@ struct Fixture
 TEST_CASE ("Presets: each built effect has the five factory folders with at least two presets each")
 {
     Fixture f;
-    for (auto e : { EffectId::heat, EffectId::echo, EffectId::plate, EffectId::morph })
+    for (auto e : { EffectId::heat, EffectId::echo, EffectId::plate, EffectId::morph, EffectId::tune })
     {
         auto cats = f.pm.categories (e);
         for (auto* c : { "Church Vocal", "Podcast Voice", "Choir", "Music", "Creative" })
@@ -580,8 +580,13 @@ TEST_CASE ("Parameters: every v0.5 ID keeps its range, default and choice list")
         ++checked;
     }
     REQUIRE (checked == 98);
-    // Nothing else crept in before Task 2: the layout still has exactly these IDs.
-    REQUIRE (pr.p.getParameters().size() == checked);
+    // Task 7 appends the 47 tune_ IDs after Voice Morph; nothing else crept in and the 98 keep their host positions.
+    REQUIRE (pr.p.getParameters().size() == checked + 47);
+    int pos = 0;
+    for (auto& g : golden::kParams)
+        REQUIRE (juce::String (g.id) == dynamic_cast<juce::RangedAudioParameter*> (pr.p.getParameters()[pos++])->getParameterID());
+    for (int i = checked; i < checked + 47; ++i)
+        REQUIRE (dynamic_cast<juce::RangedAudioParameter*> (pr.p.getParameters()[i])->getParameterID().startsWith ("tune_"));
 }
 
 #if JUCE_LINUX
@@ -735,7 +740,7 @@ TEST_CASE ("Effect menu: Wider and Filter stay coming soon and keep their names"
 {
     REQUIRE (! isBuilt (EffectId::wider));
     REQUIRE (! isBuilt (EffectId::filter));
-    REQUIRE (! isBuilt (EffectId::tune));   // Task 7 flips these
+    REQUIRE (isBuilt (EffectId::tune));     // built in v0.6 Task 7
     REQUIRE (! isBuilt (EffectId::freeze)); // Task 15 flips these
     REQUIRE (juce::String (effectName (EffectId::wider)) == "Wider");
     REQUIRE (juce::String (effectName (EffectId::filter)) == "Filter");
@@ -750,7 +755,7 @@ TEST_CASE ("Effect menu: Wider and Filter stay coming soon and keep their names"
     for (int id = 1; id <= 10; ++id)
     {
         INFO ("menu item " << id);
-        const bool soon = id >= 5; // Wider, Filter, Crystal Echo, Space, Tune, Freeze
+        const bool soon = id >= 5 && id != 9; // Wider, Filter, Crystal Echo, Space, Freeze (item 9 = Tune is built)
         REQUIRE (box->isItemEnabled (id) == ! soon);
     }
 }
@@ -769,5 +774,127 @@ TEST_CASE ("Sessions: selecting Tune or Freeze saves and restores index 8 or 9")
         b.p.setStateInformation (blob.getData(), (int) blob.getSize());
         REQUIRE ((int) b.p.getActiveEffect() == idx);
         REQUIRE (juce::String (effectName (b.p.getActiveEffect())) == (idx == 8 ? "Tune" : "Freeze"));
+    }
+}
+
+// ---------------------------------------------------------------- v0.6 Task 7: Tune in the plug-in
+#include "../Source/Params/TuneParams.h"
+#include "TestSignals.h"
+
+TEST_CASE ("Tune: parameters reach the engine")
+{
+    Proc pr;
+    for (const char* id : { "tune_correct", "tune_mode", "tune_key", "tune_scale", "tune_n0", "tune_n11", "tune_speed", "tune_natural", "tune_tol", "tune_throat",
+                            "tune_midi", "tune_lead", "tune_hsource", "tune_h1_on", "tune_h4_on", "tune_h1_int", "tune_h4_int", "tune_h1_level", "tune_h4_level",
+                            "tune_h1_pan", "tune_h4_pan", "tune_h1_throat", "tune_h4_throat", "tune_hvary", "tune_croot", "tune_cqual", "tune_mix" })
+        REQUIRE (pr.p.apvts.getParameter (id) != nullptr);
+    pr.set ("tune_correct", 0.0f); pr.set ("tune_mode", 1.0f); pr.set ("tune_key", 2.0f); pr.set ("tune_scale", 8.0f);
+    for (int i = 0; i < 12; ++i) pr.set (("tune_n" + std::to_string (i)).c_str(), (i == 0 || i == 4 || i == 7) ? 1.0f : 0.0f);
+    pr.set ("tune_speed", 120.0f); pr.set ("tune_natural", 70.0f); pr.set ("tune_tol", 12.0f); pr.set ("tune_throat", 115.0f);
+    pr.set ("tune_midi", 1.0f); pr.set ("tune_lead", -9.0f); pr.set ("tune_hsource", 1.0f);
+    const float ints[4] = { 5, -7, 3, 24 }, lv[4] = { -3, -12, -20, 0 }, pan[4] = { -100, 25, 60, -5 }, th[4] = { 80, 90, 110, 125 };
+    for (int k = 0; k < 4; ++k)
+    {
+        const auto n = "tune_h" + std::to_string (k + 1) + "_";
+        pr.set ((n + "on").c_str(), k % 2 == 0 ? 1.0f : 0.0f); pr.set ((n + "int").c_str(), ints[k]); pr.set ((n + "level").c_str(), lv[k]);
+        pr.set ((n + "pan").c_str(), pan[k]); pr.set ((n + "throat").c_str(), th[k]);
+    }
+    pr.set ("tune_hvary", 65.0f); pr.set ("tune_croot", 9.0f); pr.set ("tune_cqual", 4.0f); pr.set ("tune_mix", 35.0f);
+    const auto t = ptfx::params::readTune (pr.p.apvts);
+    REQUIRE (! t.correct);
+    REQUIRE (t.mode == 1);
+    REQUIRE (t.key == 2);
+    REQUIRE (t.scale == ptfx::Tune::Scale::custom);
+    REQUIRE (t.customMask == ((1u << 0) | (1u << 4) | (1u << 7)));
+    REQUIRE (t.speedMs == Approx (120.0f).margin (0.5));
+    REQUIRE (t.natural == Approx (0.7f).margin (0.002));
+    REQUIRE (t.tolCents == Approx (12.0f).margin (0.5));
+    REQUIRE (t.throat == Approx (1.15f).margin (0.003));
+    REQUIRE (t.midiTarget);
+    REQUIRE (t.leadDb == Approx (-9.0f).margin (0.01));
+    REQUIRE (t.hSource == 1);
+    for (int k = 0; k < 4; ++k)
+    {
+        REQUIRE (t.h[k].on == (k % 2 == 0));
+        REQUIRE (t.h[k].interval == (int) ints[k]);
+        REQUIRE (t.h[k].levelDb == Approx (lv[k]).margin (0.01));
+        REQUIRE (t.h[k].pan == Approx (pan[k] * 0.01f).margin (0.002));
+        REQUIRE (t.h[k].throat == Approx (th[k] * 0.01f).margin (0.003));
+    }
+    REQUIRE (t.vary == Approx (0.65f).margin (0.002));
+    REQUIRE (t.chordRoot == 9);
+    REQUIRE (t.chordQuality == 4);
+    REQUIRE (t.mix == Approx (0.35f).margin (0.002));
+    pr.set ("tune_lead", -60.0f);
+    REQUIRE (ptfx::params::readTune (pr.p.apvts).leadDb <= -100.0f); // -60 = off
+    REQUIRE (ptfx::isBuilt (EffectId::tune));
+    ui::Header h (pr.p);
+    juce::ComboBox* box = nullptr;
+    for (auto* ch : h.getChildren())
+        if (auto* cb = dynamic_cast<juce::ComboBox*> (ch)) box = cb;
+    REQUIRE (box != nullptr);
+    REQUIRE (box->isItemEnabled (9));
+}
+
+TEST_CASE ("Tune: latency is 1088 at 48 kHz and lines up with the shared latency")
+{
+    Proc pr;
+    pr.set ("effect", 8.0f);
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        pr.set ("tune_mix", pass == 0 ? 0.0f : 100.0f); // Mix 0, then the defaults
+        pr.silence (48000);
+        REQUIRE (pr.p.getLatencySamples() == 1088);
+        REQUIRE (impulseArrival (pr) == pr.p.getLatencySamples());
+    }
+}
+
+TEST_CASE ("Tune: MIDI from the host reaches Tune and Voice Morph together")
+{
+    Proc pr;
+    pr.set ("effect", 8.0f);
+    pr.set ("tune_hsource", 2.0f); // Notes
+    pr.set ("tune_h1_on", 1.0f); pr.set ("tune_h2_on", 1.0f);
+    pr.silence (24000);
+    juce::MidiBuffer first;
+    first.addEvent (juce::MidiMessage::noteOn (1, 64, (juce::uint8) 100), 0);
+    first.addEvent (juce::MidiMessage::noteOn (1, 67, (juce::uint8) 100), 0);
+    const auto s = ptfx::test::vowel (96000, 293.66f, 48000.0);
+    juce::AudioBuffer<float> in (2, 96000);
+    for (int i = 0; i < 96000; ++i) { in.setSample (0, i, s.l[(size_t) i]); in.setSample (1, i, s.l[(size_t) i]); }
+    auto out = pr.runMidi (in, first);
+    std::vector<float> mono ((size_t) out.getNumSamples());
+    for (size_t i = 0; i < mono.size(); ++i) mono[i] = out.getSample (0, (int) i) + out.getSample (1, (int) i);
+    const auto pk = ptfx::test::spectralPeaks (mono, 48000, 96000, 48000.0, 320.0f, 470.0f);
+    std::vector<float> hz;
+    for (const auto& q : pk)
+    {
+        bool dup = false;
+        for (float h : hz) dup = dup || std::fabs (h - q.hz) < 15.0f;
+        if (! dup) hz.push_back (q.hz);
+        if (hz.size() == 2) break;
+    }
+    std::sort (hz.begin(), hz.end());
+    REQUIRE (hz.size() == 2);
+    REQUIRE (hz[0] == Approx (329.63).epsilon (0.01));
+    REQUIRE (hz[1] == Approx (392.00).epsilon (0.01));
+    const auto n = pr.p.getMorphNotes();
+    REQUIRE (n[0] == 64);
+    REQUIRE (n[1] == 67);
+    REQUIRE (n[2] == -1);
+}
+
+TEST_CASE ("Tune: every factory preset loads and plays finite")
+{
+    Proc pr;
+    pr.set ("effect", 8.0f);
+    REQUIRE (factoryPresets (EffectId::tune).size() == 10);
+    for (const auto& fp : factoryPresets (EffectId::tune))
+    {
+        pr.p.presets.load (EffectId::tune, fp.category, fp.name);
+        auto out = pr.run (sineBuffer (48000.0, 220.0f, 0.3f, 48000));
+        INFO (fp.name);
+        REQUIRE (allFiniteBuf (out));
+        REQUIRE (peakOf (out) < 4.0f);
     }
 }

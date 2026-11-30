@@ -38,14 +38,18 @@ Effect* ProTunezFXToysProcessor::engine (EffectId e)
         case EffectId::echo:  return &echo;
         case EffectId::plate: return &plate;
         case EffectId::morph: return &morph;
-        case EffectId::wider: case EffectId::filter: case EffectId::crystal: case EffectId::space: case EffectId::tune: case EffectId::freeze:
+        case EffectId::tune:  return &tune;
+        case EffectId::wider: case EffectId::filter: case EffectId::crystal: case EffectId::space: case EffectId::freeze:
         default:              return nullptr; // not built yet: passes audio through
     }
 }
 
-void ProTunezFXToysProcessor::forEachMidiEngine (const juce::MidiMessage&)
+void ProTunezFXToysProcessor::forEachMidiEngine (const juce::MidiMessage& m)
 {
-    // Empty until Task 7 (Tune takes MIDI too): engines other than Voice Morph that want the message are called here.
+    // Tune holds the keys whichever effect is running, like Voice Morph (keys held across an effect switch stay held).
+    if (m.isNoteOn()) tune.noteOn (m.getNoteNumber());
+    else if (m.isNoteOff()) tune.noteOff (m.getNoteNumber());
+    else if (m.isAllNotesOff() || m.isAllSoundOff()) tune.allNotesOff();
 }
 
 float ProTunezFXToysProcessor::getMeter() const
@@ -63,7 +67,8 @@ void ProTunezFXToysProcessor::pushParams (EffectId e)
         case EffectId::echo:  echo.setParams (params::readEcho (apvts)); break;
         case EffectId::plate: plate.setParams (params::readPlate (apvts)); break;
         case EffectId::morph: morph.setParams (params::readMorph (apvts)); break;
-        case EffectId::wider: case EffectId::filter: case EffectId::crystal: case EffectId::space: case EffectId::tune: case EffectId::freeze:
+        case EffectId::tune:  tune.setParams (params::readTune (apvts)); break;
+        case EffectId::wider: case EffectId::filter: case EffectId::crystal: case EffectId::space: case EffectId::freeze:
         default: break;
     }
 }
@@ -124,7 +129,7 @@ void ProTunezFXToysProcessor::processBlock (juce::AudioBuffer<float>& buffer, ju
         if (lock.isLocked()) { echo.setPattern (pendingPattern); patternDirty.store (false); }
     }
 
-    // MIDI notes go to Voice Morph whichever effect is running, so keys held across an effect switch stay held.
+    // MIDI notes go to Voice Morph and Tune whichever effect is running, so keys held across an effect switch stay held.
     // Events are applied at the start of the block (Ruling B1); nothing here allocates.
     for (const auto meta : midi)
     {
