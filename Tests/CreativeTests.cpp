@@ -1,5 +1,8 @@
 // Tests for the creative effects (v0.6 Tasks 11-18): Echo engines first. No JUCE needed.
 #include "../Source/DSP/Echo.h"
+#include "../Source/DSP/Fft.h"
+#include "../Source/DSP/Freeze.h"
+#include "../Source/DSP/SpectralFreeze.h"
 #include "../Source/DSP/SincReader.h"
 #include "EchoGolden.h"
 #include "TestSignals.h"
@@ -437,5 +440,317 @@ TEST_CASE ("Echo engines: every engine is silent, finite, lets go and stays unde
             REQUIRE (tailL == 0.0f);
             REQUIRE (tailR == 0.0f);
         }
+    }
+}
+
+// ================================================================ v0.6 Task 13: spectral freeze
+namespace
+{
+constexpr size_t kNone = (size_t) -1;
+const double kBandCentres[26] = { 50, 63, 80, 100, 125, 160, 200, 250, 315, 400, 500, 630, 800, 1000, 1250, 1600, 2000, 2500, 3150, 4000, 5000, 6300, 8000, 10000, 12500, 16000 };
+
+int bandOf (double fc) { for (int i = 0; i < 26; ++i) if (kBandCentres[i] == fc) return i; return -1; }
+
+/** Mean |X|^2 per bin of periodic-Hann frames (N = 4096) ending at the given sample indices; summed into the 26 third-octave bands, in dB. */
+std::vector<double> bandsDb (const std::vector<float>& v, const std::vector<size_t>& ends, double sr)
+{
+    constexpr int N = 4096;
+    Fft fft; fft.prepare (N);
+    std::vector<double> pw (N / 2 + 1, 0.0);
+    std::vector<float> re (N), im (N);
+    for (size_t e : ends)
+    {
+        for (int n = 0; n < N; ++n) { re[(size_t) n] = (float) (0.5 - 0.5 * std::cos (kTwoPi * n / N)) * v[e - N + (size_t) n]; im[(size_t) n] = 0.0f; }
+        fft.forward (re.data(), im.data());
+        for (int k = 0; k <= N / 2; ++k) pw[(size_t) k] += (double) re[(size_t) k] * re[(size_t) k] + (double) im[(size_t) k] * im[(size_t) k];
+    }
+    std::vector<double> db (26, -200.0);
+    const double edge = std::pow (2.0, 1.0 / 6.0);
+    for (int b = 0; b < 26; ++b)
+    {
+        double sum = 0.0;
+        for (int k = 1; k <= N / 2; ++k)
+        {
+            const double f = (double) k * sr / N;
+            if (f >= kBandCentres[b] / edge && f < kBandCentres[b] * edge) sum += pw[(size_t) k];
+        }
+        db[(size_t) b] = 10.0 * std::log10 (sum / (double) ends.size() + 1.0e-30);
+    }
+    return db;
+}
+
+/** Third-octave band levels (dB) of v[from, to): frames of 4096 every 1024. */
+std::vector<double> thirdOctaveDb (const std::vector<float>& v, size_t from, size_t to, double sr)
+{
+    std::vector<size_t> ends;
+    for (size_t e = from + 4096; e <= to; e += 1024) ends.push_back (e);
+    return bandsDb (v, ends, sr);
+}
+
+Stereo pinkFs (int n, float amp)
+{
+    Stereo s (n);
+    NoiseSource ns;
+    for (int i = 0; i < n; ++i) s.l[(size_t) i] = s.r[(size_t) i] = amp * ns.pink();
+    return s;
+}
+
+/** Runs a SpectralFreeze over `in` in 256-sample blocks; hold goes on at engageAt and off at releaseAt (block-aligned). Output = the frozen layer. */
+Stereo runSf (SpectralFreeze& sf, const Stereo& in, size_t engageAt, size_t releaseAt = kNone)
+{
+    Stereo out ((int) in.l.size());
+    for (size_t i = 0; i < in.l.size(); i += kBlock)
+    {
+        const int n = (int) std::min ((size_t) kBlock, in.l.size() - i);
+        if (i == engageAt) sf.setHold (true);
+        if (i == releaseAt) sf.setHold (false);
+        sf.process (in.l.data() + i, in.r.data() + i, out.l.data() + i, out.r.data() + i, n);
+    }
+    return out;
+}
+
+SpectralFreeze::Params sfParams (float captureMs, float drift, float attackMs = 20.0f, float releaseMs = 200.0f, float tone = 0.0f)
+{
+    SpectralFreeze::Params p;
+    p.captureMs = captureMs; p.drift = drift; p.attackMs = attackMs; p.releaseMs = releaseMs; p.toneDbPerOct = tone; p.levelDb = 0.0f;
+    return p;
+}
+
+/** Decimates by box-averaging `by` samples. */
+std::vector<float> decimate (const std::vector<float>& v, size_t from, size_t to, int by)
+{
+    std::vector<float> o;
+    for (size_t i = from; i + (size_t) by <= to; i += (size_t) by)
+    {
+        float a = 0.0f;
+        for (int j = 0; j < by; ++j) a += v[i + (size_t) j];
+        o.push_back (a / (float) by);
+    }
+    return o;
+}
+
+/** Runs a Freeze effect over `in`; Params::hold goes on at engageAt and off at releaseAt (block-aligned). */
+Stereo runFz (const Freeze::Params& p0, Stereo in, double sr, size_t engageAt, size_t releaseAt = kNone)
+{
+    Freeze fz;
+    Freeze::Params p = p0; p.hold = false;
+    fz.setParams (p);
+    fz.prepare (sr, kBlock);
+    run (fz, in, [&] (size_t i)
+    {
+        if (i == engageAt) { p.hold = true; fz.setParams (p); }
+        if (i == releaseAt) { p.hold = false; fz.setParams (p); }
+    });
+    return in;
+}
+
+Freeze::Params fzParams (float attackMs, float releaseMs, float live, float drift = 0.0f, float tone = 0.0f)
+{
+    Freeze::Params p;
+    p.captureMs = 250.0f; p.drift = drift; p.toneDbPerOct = tone; p.attackMs = attackMs; p.releaseMs = releaseMs; p.levelDb = 0.0f; p.live = live; p.mix = 1.0f;
+    return p;
+}
+} // namespace
+
+TEST_CASE ("Fft: sizes up to 65536 are built and round-trip")
+{
+    Fft fft; fft.prepare (65536);
+    REQUIRE (fft.size() == 65536);
+    NoiseSource ns;
+    std::vector<float> re (65536), im (65536, 0.0f), ref;
+    for (auto& x : re) x = ns.white();
+    ref = re;
+    fft.forward (re.data(), im.data());
+    fft.inverse (re.data(), im.data());
+    double worst = 0.0;
+    for (size_t i = 0; i < ref.size(); ++i) worst = std::max (worst, (double) std::fabs (re[i] - ref[i]));
+    REQUIRE (worst < 1.0e-4);
+}
+
+TEST_CASE ("SpectralFreeze: the hold keeps the captured spectrum up to 16 kHz")
+{
+    constexpr double sr = 48000.0;
+    Stereo in = pinkFs (5 * 48000, 0.5f);
+    const size_t c0 = 1024 * 94;
+    SpectralFreeze sf; sf.setParams (sfParams (250.0f, 0.0f)); sf.prepare (sr, kBlock);
+    Stereo out = runSf (sf, in, c0);
+    std::vector<size_t> ends;
+    for (size_t j = 0; (double) (j * 1024) < 0.250 * sr; ++j) ends.push_back (c0 - j * 1024);
+    const auto ref = bandsDb (in.l, ends, sr);
+    const size_t from = c0 + (size_t) ((0.020 + 0.5) * sr);
+    const auto got = thirdOctaveDb (out.l, from, from + (size_t) (2.0 * sr), sr);
+    double worst = 0.0;
+    for (int b = 0; b < 26; ++b)
+    {
+        const double d = got[(size_t) b] - ref[(size_t) b];
+        std::printf ("band %6.0f Hz: ref %7.2f dB, frozen %7.2f dB, diff %+5.2f\n", kBandCentres[b], ref[(size_t) b], got[(size_t) b], d);
+        worst = std::max (worst, std::fabs (d));
+    }
+    INFO ("worst band deviation " << worst << " dB");
+    REQUIRE (worst <= 1.0);
+}
+
+TEST_CASE ("SpectralFreeze: no loop seam")
+{
+    constexpr double sr = 48000.0;
+    Stereo in = pinkFs (6 * 48000, 0.5f);
+    const size_t c0 = 1024 * 94;
+    SpectralFreeze sf; sf.setParams (sfParams (250.0f, 0.2f)); sf.prepare (sr, kBlock);
+    Stereo out = runSf (sf, in, c0);
+    const size_t from = c0 + (size_t) (0.3 * sr);
+    REQUIRE (rms (out.l, from, from + (size_t) (3.0 * sr)) > 0.02f); // it sounds
+    const auto d = decimate (out.l, from, from + (size_t) (3.0 * sr), 8); // 6 kHz: the full 48 kHz search would take 18 G multiply-adds
+    const float ac = autocorrMax (d, 0, d.size(), (int) (0.050 * sr / 8.0), (int) (2.0 * sr / 8.0));
+    std::printf ("frozen pink noise, Drift 20 %%: autocorrelation max %.3f (lags 50 ms - 2 s)\n", ac);
+    REQUIRE (ac < 0.2f);
+}
+
+TEST_CASE ("SpectralFreeze: a frozen sine stays a steady sine")
+{
+    constexpr double sr = 48000.0;
+    for (float f : { 1000.0f, 220.0f })
+    {
+        Stereo in = sineFs ((int) (6.7 * sr), f, 0.3f, sr);
+        const size_t c0 = 1024 * 47;
+        SpectralFreeze sf; sf.setParams (sfParams (250.0f, 0.0f)); sf.prepare (sr, kBlock);
+        Stereo out = runSf (sf, in, c0);
+        const size_t from = c0 + (size_t) (0.5 * sr), to = from + (size_t) (5.0 * sr);
+        // level: 10 ms RMS frames (a whole number of periods, so the measurement itself does not ripple)
+        const int win = (int) std::lround (std::max (1.0, std::round (0.010 * f)) * sr / f);
+        std::vector<double> db;
+        for (size_t i = from; i + (size_t) win <= to; i += (size_t) win) db.push_back (20.0 * std::log10 (rms (out.l, i, i + (size_t) win) + 1.0e-12));
+        double mean = 0.0, var = 0.0;
+        for (double x : db) mean += x;
+        mean /= (double) db.size();
+        for (double x : db) var += (x - mean) * (x - mean);
+        const double sd = std::sqrt (var / (double) db.size());
+        const double hz = zeroCrossHz (out.l, from, to, sr);
+        const double cents = 1200.0 * std::log2 (hz / (double) f);
+        // THD+N over 0.5 s: remove the best sine at the measured frequency
+        const size_t a = from + (size_t) sr, b = a + (size_t) (0.5 * sr);
+        double sc = 0.0, ss = 0.0, cc = 0.0, ssn = 0.0, cx = 0.0, sx = 0.0;
+        for (size_t i = a; i < b; ++i)
+        {
+            const double ph = kTwoPi * hz * (double) i / sr, c = std::cos (ph), s = std::sin (ph), x = out.l[i];
+            cc += c * c; ssn += s * s; sc += s * c; cx += c * x; sx += s * x;
+        }
+        (void) ss;
+        const double det = cc * ssn - sc * sc, ac = (cx * ssn - sx * sc) / det, as = (sx * cc - cx * sc) / det;
+        double resid = 0.0, sig = 0.0;
+        for (size_t i = a; i < b; ++i)
+        {
+            const double ph = kTwoPi * hz * (double) i / sr, y = ac * std::cos (ph) + as * std::sin (ph), x = out.l[i];
+            resid += (x - y) * (x - y); sig += y * y;
+        }
+        const double thdn = 10.0 * std::log10 (resid / sig + 1.0e-30);
+        std::printf ("frozen %.0f Hz: level std %.4f dB, %.3f Hz (%+.3f cents), THD+N %.1f dB, amplitude %.4f\n", (double) f, sd, hz, cents, thdn, std::sqrt (ac * ac + as * as));
+        INFO ("f " << f);
+        REQUIRE (sd < 0.1);
+        REQUIRE (std::fabs (cents) < 1.0);
+        REQUIRE (thdn < -40.0);
+    }
+}
+
+TEST_CASE ("Freeze: engaging and releasing do not click and follow Attack and Release")
+{
+    constexpr double sr = 48000.0;
+    const size_t c0 = 1024 * 47, c1 = c0 + 1024 * 47; // c0 = 376 periods of 375 Hz: the input stops at a zero crossing
+    Stereo in = sineFs ((int) (c1 + (size_t) sr), 375.0f, 0.3f, sr);
+    for (size_t i = c0; i < in.l.size(); ++i) in.l[i] = in.r[i] = 0.0f;
+    const float attack = 100.0f, release = 300.0f;
+    Stereo out = runFz (fzParams (attack, release, 1.0f), in, sr, c0, c1);
+    const float natural = 0.3f * (float) (kTwoPi * 375.0 / sr);
+    INFO ("max step " << maxStep (out.l) << " natural " << natural);
+    REQUIRE (maxStep (out.l) < 1.5f * natural);
+    const size_t win = 128; // one period of 375 Hz: an RMS window without ripple
+    const float fin = rms (out.l, c0 + (size_t) (0.4 * sr), c0 + (size_t) (0.9 * sr));
+    REQUIRE (fin > 0.15f);
+    double ta = -1.0, tr = -1.0;
+    for (size_t i = c0; i + win <= c1 && ta < 0.0; i += 8) if (rms (out.l, i, i + win) >= 0.8913f * fin) ta = ((double) (i + win / 2) - (double) c0) / sr;
+    for (size_t i = c1; i + win <= out.l.size(); i += 8) if (rms (out.l, i, i + win) >= 0.01f * fin) tr = ((double) (i + win / 2) - (double) c1) / sr;
+    std::printf ("attack -1 dB at %.4f s (Attack %.3f), release -40 dB at %.4f s (Release %.3f)\n", ta, attack * 0.001, tr, release * 0.001);
+    REQUIRE (ta >= 0.9 * attack * 0.001);
+    REQUIRE (ta <= 1.1 * attack * 0.001);
+    REQUIRE (tr >= 0.9 * release * 0.001);
+    REQUIRE (tr <= 1.1 * release * 0.001);
+}
+
+TEST_CASE ("Freeze: Live sets the dry layer and Tone tilts the hold")
+{
+    constexpr double sr = 48000.0;
+    const size_t c0 = 1024 * 47;
+    {
+        Stereo in = sineFs ((int) (3.0 * sr), 500.0f, 0.3f, sr);
+        Stereo hi = sineFs ((int) (3.0 * sr), 3000.0f, 0.3f, sr);
+        for (size_t i = c0; i < in.l.size(); ++i) in.l[i] = in.r[i] = hi.l[i]; // after the engage the live input is a 3 kHz tone
+        Stereo out = runFz (fzParams (20.0f, 200.0f, 0.0f), in, sr, c0);
+        const size_t a = c0 + (size_t) (0.2 * sr), b = a + (size_t) sr;
+        const float held = level (out.l, 500.0f, a, b, sr), live = level (out.l, 3000.0f, a, b, sr);
+        std::printf ("Live 0: frozen 500 Hz %.4f, live 3 kHz %.7f (%.1f dB below the input)\n", held, live, 20.0 * std::log10 (live / 0.3 + 1e-12));
+        REQUIRE (held > 0.25f);
+        REQUIRE (live < 0.3f * 1.0e-3f);
+        // Live 100: both
+        Stereo out2 = runFz (fzParams (20.0f, 200.0f, 1.0f), in, sr, c0);
+        REQUIRE (level (out2.l, 3000.0f, a, b, sr) > 0.25f);
+        REQUIRE (level (out2.l, 500.0f, a, b, sr) > 0.25f);
+    }
+    {
+        Stereo in = whiteFs ((int) (3.0 * sr), 0.2f, sr);
+        const size_t from = c0 + (size_t) (0.3 * sr), to = from + (size_t) (1.5 * sr);
+        Stereo flat = runFz (fzParams (20.0f, 200.0f, 0.0f, 0.0f, 0.0f), in, sr, c0);
+        Stereo tilt = runFz (fzParams (20.0f, 200.0f, 0.0f, 0.0f, 6.0f), in, sr, c0);
+        const auto bf = thirdOctaveDb (flat.l, from, to, sr), bt = thirdOctaveDb (tilt.l, from, to, sr);
+        const int k1 = bandOf (1000.0), k4 = bandOf (4000.0);
+        const double rise = (bt[(size_t) k4] - bt[(size_t) k1]) - (bf[(size_t) k4] - bf[(size_t) k1]);
+        std::printf ("Tone +6 dB/oct: 4 kHz against 1 kHz %+.2f dB (want +12)\n", rise);
+        REQUIRE (std::fabs (rise - 12.0) <= 1.0);
+    }
+}
+
+TEST_CASE ("Freeze: latency is 0, silent after release, finite at 44.1/48/96, CPU < 250 ms")
+{
+    {
+        Freeze fz; fz.prepare (48000.0, kBlock);
+        REQUIRE (fz.latency() == 0);
+    }
+    for (double sr : { 44100.0, 48000.0, 96000.0 })
+    {
+        const size_t c0 = (size_t) (sr) / 256 * 256, c1 = c0 + 256 * 188;
+        Stereo in = whiteFs ((int) (5.0 * sr), 0.3f, sr);
+        for (size_t i = c0; i < in.l.size(); ++i) in.l[i] = in.r[i] = 0.0f;
+        Stereo out = runFz (fzParams (50.0f, 200.0f, 1.0f, 0.5f), in, sr, c0, c1);
+        INFO ("sr " << sr);
+        REQUIRE (allFinite (out));
+        REQUIRE (rms (out.l, c0 + (size_t) (0.3 * sr), c0 + (size_t) (0.9 * sr)) > 0.05f); // the hold sounds with the input gone
+        float tail = 0.0f;
+        for (size_t i = c1 + (size_t) (0.4 * sr); i < out.l.size(); ++i) tail = std::max (tail, std::max (std::fabs (out.l[i]), std::fabs (out.r[i])));
+        REQUIRE (tail < 1.0e-6f);
+    }
+    {
+        // Mix 0 is the input, exactly, even while held
+        Stereo in = whiteFs (48000, 0.3f, 48000.0);
+        Freeze::Params p = fzParams (50.0f, 200.0f, 1.0f); p.mix = 0.0f;
+        Stereo out = runFz (p, in, 48000.0, 1024);
+        REQUIRE (out.l == in.l);
+    }
+    {
+        // CPU: 1 s of stereo at 48 kHz with the hold on (after 1.5 s of capture, so the engage cost is inside the second), Capture 2 s, Drift 100 %
+        constexpr double sr = 48000.0;
+        Stereo in = pinkFs (48000 + 72000, 0.3f);
+        Freeze::Params p = fzParams (50.0f, 200.0f, 1.0f, 1.0f); p.captureMs = 2000.0f;
+        Freeze fz; fz.setParams (p); fz.prepare (sr, kBlock);
+        Stereo head (72000), body (48000);
+        std::copy (in.l.begin(), in.l.begin() + 72000, head.l.begin()); std::copy (in.r.begin(), in.r.begin() + 72000, head.r.begin());
+        std::copy (in.l.begin() + 72000, in.l.end(), body.l.begin()); std::copy (in.r.begin() + 72000, in.r.end(), body.r.begin());
+        run (fz, head);
+        p.hold = true; fz.setParams (p);
+        const auto t0 = std::chrono::steady_clock::now();
+        run (fz, body);
+        const double ms = std::chrono::duration<double, std::milli> (std::chrono::steady_clock::now() - t0).count();
+        std::printf ("Freeze spectral hold, Drift 100 %%, Capture 2 s: %.1f ms per second\n", ms);
+        INFO ("took " << ms << " ms");
+        REQUIRE (ms < (std::getenv ("CI") ? 500.0 : 250.0));
+        REQUIRE (allFinite (body));
+        REQUIRE (rms (body.l, 24000, 48000) > 0.05f);
     }
 }

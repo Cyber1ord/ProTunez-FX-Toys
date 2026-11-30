@@ -11,11 +11,11 @@ namespace ptfx
 class Fft
 {
 public:
-    /** n must be a power of two (64..8192). */
+    /** n must be a power of two (64..65536). */
     void prepare (int n)
     {
         int size = 64;
-        while (size < n && size < 8192) size <<= 1;
+        while (size < n && size < 65536) size <<= 1;
         count = size;
         int bits = 0;
         while ((1 << bits) < count) ++bits;
