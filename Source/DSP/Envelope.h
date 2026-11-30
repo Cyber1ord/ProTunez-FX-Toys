@@ -115,10 +115,12 @@ public:
     static constexpr float kMaxLogGain = 2.763f; // 24 dB in nepers
     static constexpr float kFloorNepers = 6.9078f; // 60 dB: nothing is weighted or boosted below this re the envelope peak
     static constexpr float kWeightPower = 3.0f;     // weight E^3 (not E^2): puts a little more of the fit on the formant peaks
+    static constexpr float kAirWeight = 0.1f;      // Throat: weight floor above the air-band taper, so the fit holds the air band at unity gain
     static constexpr double kRegularise = 1.0e-4;   // white-noise correction of the normal equations
 
-    void prepare (double /*sampleRate*/, int fftSize)
+    void prepare (double sampleRate, int fftSize)
     {
+        sr = sampleRate;
         fft.prepare (fftSize);
         n = fft.size();
         M = n / 8;
@@ -155,50 +157,57 @@ public:
         minimise sum E^p |H - R|^2 (p = kWeightPower). A windowed inverse FFT of R cannot follow formants narrower than about 2 sr / taps. */
     void design (const SpectralEnvelope& env, float alpha)
     {
-        std::copy (cur.begin(), cur.end(), from.begin());
-        fromDelta = curDelta;
-        if (std::fabs (alpha - 1.0f) < 1.0e-4f) { setDelta (to); toDelta = true; }
-        else
+        const float inv = 1.0f / alpha;
+        designFrom (env, std::fabs (alpha - 1.0f) < 1.0e-4f, [=] (int k) { return (float) k * inv; });
+    }
+
+    /** Throat (v0.6 Ruling 4): tract = vocal-tract length ratio (1 = unchanged), formantRatio = the v0.5 uniform shift on top. */
+    struct Warp { float tract = 1.0f; float formantRatio = 1.0f; };
+
+    /** Knee of the vocal-tract-length warp: min (4.5 kHz, 0.8 f_N / max (1, 1 / tract)). */
+    static double vtlnKnee (float tract, double sr)
+    {
+        const double fN = 0.5 * sr;
+        return std::min (4500.0, 0.8 * fN / std::max (1.0, 1.0 / (double) tract));
+    }
+
+    /** w (f) of v0.6 Ruling 4 (Lee and Rose 1996; Eide and Gish 1996): f / tract up to the knee, then a straight line to (f_N, f_N), so
+        the air band above the knee stays put. Continuous, strictly increasing, w (0) = 0, w (f_N) = f_N; tract 1 is the identity. */
+    static float vtlnMap (float hz, float tract, double sr)
+    {
+        if (tract == 1.0f) return hz;
+        const double fN = 0.5 * sr, fk = vtlnKnee (tract, sr), t = (double) tract, f = (double) hz;
+        if (f <= fk) return (float) (f / t);
+        const double slope = (fN - fk / t) / (fN - fk);
+        return (float) (fN - (fN - f) * slope);
+    }
+
+    /** Inverse of vtlnMap (used to sample E: the new envelope at g is the old one at w^-1 (g)). */
+    static double vtlnInverse (double g, float tract, double sr)
+    {
+        if (tract == 1.0f) return g;
+        const double fN = 0.5 * sr, fk = vtlnKnee (tract, sr), t = (double) tract;
+        if (g <= fk / t) return g * t;
+        const double slope = (fN - fk / t) / (fN - fk);
+        return fN - (fN - g) / slope;
+    }
+
+    /** Like design(), with the Throat warp: the gain is E (src (f)) / E (f) with src = w^-1 (f / formantRatio), then the same least-squares
+        FIR. Tract 1 and formantRatio 1 is the exact delay. */
+    void designWarp (const SpectralEnvelope& env, Warp w)
+    {
+        if (std::fabs (w.tract - 1.0f) < 1.0e-4f)
         {
-            const int half = n / 2;
-            const float inv = 1.0f / alpha;
-            float lmax = -1.0e30f;
-            for (int k = 0; k <= half; ++k) lmax = std::max (lmax, env.logMagAtBin ((float) k));
-            const float lfloor = lmax - kFloorNepers; // nothing is weighted or boosted below -60 dB re the envelope peak
-            int edge = half; // last bin above the floor: beyond it the shifted envelope has nothing to say (ratio 1)
-            while (edge > 0 && env.logMagAtBin ((float) edge) <= lfloor + 1.0e-3f) --edge;
-            auto lev = [&] (float bin) { return std::max (env.logMagAtBin (bin), lfloor) - lmax; };
-            std::fill (im.begin(), im.end(), 0.0f);
-            std::fill (im2.begin(), im2.end(), 0.0f);
-            for (int k = 0; k <= half; ++k)
-            {
-                const float le = lev ((float) k);
-                const float w = std::exp (kWeightPower * le);
-                const float src = (float) k * inv;
-                const float ratio = src > (float) edge ? 1.0f : std::exp (clampv (lev (src) - le, -kMaxLogGain, kMaxLogGain));
-                re[(size_t) k] = w;
-                re2[(size_t) k] = w * ratio;
-                if (k > 0 && k < half) { re[(size_t) (n - k)] = w; re2[(size_t) (n - k)] = w * ratio; }
-            }
-            fft.inverse (re.data(), im.data());   // autocorrelation of the weight
-            fft.inverse (re2.data(), im2.data()); // cross-correlation with the target
-            for (int i = 0; i <= taps; ++i) rr[(size_t) i] = (double) re[(size_t) i];
-            rr[0] *= 1.0 + kRegularise;
-            for (int i = 0; i < taps; ++i) bb[(size_t) i] = (double) re2[(size_t) std::abs (i - M)];
-            if (solve())
-            {
-                for (int j = 0; j <= M; ++j) // exact symmetry = exactly linear phase
-                {
-                    const float v = (float) (0.5 * (xx[(size_t) (M + j)] + xx[(size_t) (M - j)]));
-                    to[(size_t) (M + j)] = to[(size_t) (M - j)] = v;
-                }
-                toDelta = false;
-            }
-            else { setDelta (to); toDelta = true; }
+            design (env, w.formantRatio);
+            return;
         }
-        step = 0;
-        count = 0;
-        if (fromDelta && toDelta) finish(); // delta to delta: nothing to glide
+        const double binHz = sr / (double) n, ratioInv = 1.0 / (double) w.formantRatio;
+        const float tract = w.tract;
+        const double rate = sr;
+        // above the knee the warped envelope is only noise ripple: the gain fades to 0 dB between 1x and 1.5x the output knee
+        const double kneeOut = std::max (vtlnKnee (tract, sr), vtlnKnee (tract, sr) / (double) tract);
+        designFrom (env, false, [=] (int k) { return (float) (vtlnInverse ((double) k * binHz * ratioInv, tract, rate) / binHz); },
+                    (float) (kneeOut / binHz), (float) (1.5 * kneeOut / binHz));
     }
 
     /** Jumps to the designed set at once (tests, first design). */
@@ -246,11 +255,63 @@ public:
 
 private:
     Fft fft;
+    double sr = 48000.0;
     int n = 0, M = 0, taps = 1, stepLen = 1, step = kSteps, count = 0;
     int wp[2] { 0, 0 };
     bool fromDelta = true, toDelta = true, curDelta = true;
     std::vector<float> re, im, re2, im2, from, to, cur, buf[2];
     std::vector<double> rr, bb, xx, ly, lz, lv; // normal equations and Levinson work arrays (allocated in prepare)
+
+    template <class SrcBin>
+    void designFrom (const SpectralEnvelope& env, bool identity, SrcBin srcBin, float taperLo = 0.0f, float taperHi = 0.0f)
+    {
+        std::copy (cur.begin(), cur.end(), from.begin());
+        fromDelta = curDelta;
+        if (identity) { setDelta (to); toDelta = true; }
+        else
+        {
+            const int half = n / 2;
+            float lmax = -1.0e30f;
+            for (int k = 0; k <= half; ++k) lmax = std::max (lmax, env.logMagAtBin ((float) k));
+            const float lfloor = lmax - kFloorNepers; // nothing is weighted or boosted below -60 dB re the envelope peak
+            int edge = half; // last bin above the floor: beyond it the shifted envelope has nothing to say (ratio 1)
+            while (edge > 0 && env.logMagAtBin ((float) edge) <= lfloor + 1.0e-3f) --edge;
+            auto lev = [&] (float bin) { return std::max (env.logMagAtBin (bin), lfloor) - lmax; };
+            std::fill (im.begin(), im.end(), 0.0f);
+            std::fill (im2.begin(), im2.end(), 0.0f);
+            for (int k = 0; k <= half; ++k)
+            {
+                const float le = lev ((float) k);
+                const float w = std::max (std::exp (kWeightPower * le), taperHi > 0.0f && (float) k >= taperHi ? kAirWeight : 0.0f);
+                const float src = srcBin (k);
+                float lg = src > (float) edge ? 0.0f : clampv (lev (src) - le, -kMaxLogGain, kMaxLogGain);
+                if (taperHi > 0.0f) // Throat: the gain fades to 0 dB across the air band (weak, noisy envelope there), and the fit holds it at unity
+                    lg *= (float) k <= taperLo ? 1.0f : (float) k >= taperHi ? 0.0f : 0.5f * (1.0f + std::cos (kPi * ((float) k - taperLo) / (taperHi - taperLo)));
+                const float ratio = taperHi > 0.0f ? std::exp (lg) : (src > (float) edge ? 1.0f : std::exp (lg));
+                re[(size_t) k] = w;
+                re2[(size_t) k] = w * ratio;
+                if (k > 0 && k < half) { re[(size_t) (n - k)] = w; re2[(size_t) (n - k)] = w * ratio; }
+            }
+            fft.inverse (re.data(), im.data());   // autocorrelation of the weight
+            fft.inverse (re2.data(), im2.data()); // cross-correlation with the target
+            for (int i = 0; i <= taps; ++i) rr[(size_t) i] = (double) re[(size_t) i];
+            rr[0] *= 1.0 + kRegularise;
+            for (int i = 0; i < taps; ++i) bb[(size_t) i] = (double) re2[(size_t) std::abs (i - M)];
+            if (solve())
+            {
+                for (int j = 0; j <= M; ++j) // exact symmetry = exactly linear phase
+                {
+                    const float v = (float) (0.5 * (xx[(size_t) (M + j)] + xx[(size_t) (M - j)]));
+                    to[(size_t) (M + j)] = to[(size_t) (M - j)] = v;
+                }
+                toDelta = false;
+            }
+            else { setDelta (to); toDelta = true; }
+        }
+        step = 0;
+        count = 0;
+        if (fromDelta && toDelta) finish(); // delta to delta: nothing to glide
+    }
 
     /** Levinson recursion for the symmetric Toeplitz system T x = b (first column rr, right side bb) of order `taps`. */
     bool solve()
