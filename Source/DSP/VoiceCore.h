@@ -399,6 +399,10 @@ public:
     float bypassWeight() const { return bLast; }
     float trackedPeriod() const { return tracker.period(); }
 
+    /** Number of detector hops recorded since reset (changes when `newestHop()` is a new record) and the newest record (null before the first). */
+    unsigned long hopSerial() const { return lastHops; }
+    const Hop* newestHop() const { return hopCount > 0 ? &hops[hopHead] : nullptr; }
+
     const Hop* hopNear (double t) const
     {
         const Hop* best = nullptr;

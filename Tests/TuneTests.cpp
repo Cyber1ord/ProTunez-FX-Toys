@@ -2,11 +2,13 @@
 #include "../Source/DSP/Analog.h"
 #include "../Source/DSP/Envelope.h"
 #include "../Source/DSP/Morph.h"
+#include "../Source/DSP/Tune.h"
 #include "../Source/DSP/VoiceCore.h"
 #include "TestSignals.h"
 #include <algorithm>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <vector>
@@ -190,4 +192,357 @@ TEST_CASE ("Throat: 100 % is an exact delay of M samples")
     }
     for (size_t i = 0; i < h.size(); ++i)
         REQUIRE (h[i] == ((int) i == M ? 1.0f : 0.0f));
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Task 5: Tune automatic correction
+// ---------------------------------------------------------------------------------------------------------------------
+namespace
+{
+constexpr double kD3 = 146.8324; // MIDI 50
+
+Tune::Params tuneP()
+{
+    Tune::Params p;
+    p.speedMs = 20.0f;
+    p.natural = 0.0f;
+    return p;
+}
+
+Stereo tuneThrough (const Tune::Params& p, Stereo in, double sr = 48000.0, const std::function<void (size_t, Tune&)>& before = {})
+{
+    Tune t;
+    t.setParams (p);
+    t.prepare (sr, kBlock);
+    run (t, in, [&] (size_t i) { if (before) before (i, t); });
+    return in;
+}
+
+double centsOf (double hz, double ref) { return 1200.0 * std::log2 (hz / ref); }
+
+/** Silence for `lead` seconds, then a vowel (so a voice onset is known). */
+Stereo vowelAfter (double lead, double total, float f0, double sr = 48000.0)
+{
+    const size_t l = (size_t) (lead * sr);
+    Stereo v = vowel ((int) (total * sr) - (int) l, f0, sr);
+    Stereo s ((int) (total * sr));
+    for (size_t i = 0; i < v.l.size(); ++i) s.l[l + i] = s.r[l + i] = v.l[i];
+    return s;
+}
+
+/** Mean and worst |cents - ref| of YIN frames whose whole span lies in [from, to). */
+struct CentsStat { double mean = 0.0, worst = 0.0; int n = 0; };
+CentsStat centsStat (const std::vector<float>& v, double sr, size_t from, size_t to, double refHz, int win = 1024)
+{
+    CentsStat st;
+    for (const auto& f : yinTrack (v, sr, from, to, win))
+    {
+        const double c = centsOf (f.hz, refHz);
+        st.mean += c;
+        st.worst = std::max (st.worst, std::fabs (c));
+        ++st.n;
+    }
+    if (st.n > 0) st.mean /= st.n;
+    return st;
+}
+} // namespace
+
+TEST_CASE ("Tune: a held note 30 cents sharp lands within 3 cents of the scale note")
+{
+    const double sr = 48000.0;
+    const auto in = vowel (96000, (float) (kD3 * std::pow (2.0, 30.0 / 1200.0)), sr);
+    const auto out = tuneThrough (tuneP(), in);
+    const size_t lat = (size_t) VoiceCore::latencyFor (sr);
+    const auto st = centsStat (out.l, sr, at (0.3) + lat, at (1.9), kD3);
+    INFO ("frames " << st.n << " mean " << st.mean << " worst " << st.worst);
+    REQUIRE (st.n > 20);
+    REQUIRE (std::fabs (st.mean) < 3.0);
+    REQUIRE (st.worst < 6.0);
+}
+
+TEST_CASE ("Tune: Speed sets how long the glide takes")
+{
+    const double sr = 48000.0;
+    const float f0 = (float) (kD3 * std::pow (2.0, 30.0 / 1200.0));
+    const auto in = vowelAfter (0.3, 1.5, f0);
+    const size_t lat = (size_t) VoiceCore::latencyFor (sr);
+    const size_t t0 = at (0.3) + lat; // voice onset in the output
+    {
+        auto p = tuneP();
+        p.speedMs = 200.0f;
+        const auto out = tuneThrough (p, in);
+        const auto fr = yinTrack (out.l, sr, t0, at (1.4));
+        REQUIRE_FALSE (fr.empty());
+        const YinFrame* best = &fr[0];
+        for (const auto& f : fr) if (std::fabs (f.centre - (double) (t0 + at (0.1))) < std::fabs (best->centre - (double) (t0 + at (0.1)))) best = &f;
+        const double err = centsOf (best->hz, kD3);
+        INFO ("remaining error at +100 ms: " << err << " cents");
+        REQUIRE (err > 0.35 * 30.0);
+        REQUIRE (err < 0.75 * 30.0);
+    }
+    {
+        auto p = tuneP();
+        p.speedMs = 0.0f;
+        const auto out = tuneThrough (p, in);
+        const auto fr = yinTrack (out.l, sr, t0, at (1.4));
+        // Ruling (Task 5): the detector needs ~22 ms of voice before it reports a pitch, so "10 ms" is counted from the first frame
+        // that lies wholly after the onset + 40 ms (the plan's literal 10 ms after the onset is before the pitch is known).
+        const YinFrame* first = nullptr;
+        for (const auto& f : fr) if (f.centre - f.halfSpan >= (double) (t0 + at (0.04))) { first = &f; break; }
+        REQUIRE (first != nullptr);
+        INFO ("error 40 ms after the onset: " << centsOf (first->hz, kD3) << " cents");
+        REQUIRE (std::fabs (centsOf (first->hz, kD3)) < 3.0);
+    }
+}
+
+TEST_CASE ("Tune: Natural keeps the singer's vibrato and still centres the note")
+{
+    const double sr = 48000.0;
+    const auto in = vibratoVowel (96000, (float) (kD3 * std::pow (2.0, 30.0 / 1200.0)), 40.0, 5.5, sr);
+    const size_t lat = (size_t) VoiceCore::latencyFor (sr);
+    auto depthOf = [&] (const Stereo& out, double& mean)
+    {
+        std::vector<double> c;
+        for (const auto& f : yinTrack (out.l, sr, at (0.6) + lat, at (1.9), 512)) c.push_back (centsOf (f.hz, kD3));
+        mean = 0.0;
+        for (double x : c) mean += x;
+        mean /= (double) c.size();
+        double var = 0.0;
+        for (double x : c) var += (x - mean) * (x - mean);
+        return std::sqrt (2.0) * std::sqrt (var / (double) c.size());
+    };
+    {
+        auto p = tuneP();
+        p.natural = 1.0f;
+        double mean;
+        const double depth = depthOf (tuneThrough (p, in), mean);
+        INFO ("Natural 100 %: mean " << mean << " depth " << depth);
+        REQUIRE (std::fabs (mean) < 3.0);
+        REQUIRE (std::fabs (depth - 40.0) < 6.0);
+    }
+    {
+        auto p = tuneP();
+        p.natural = 0.0f;
+        p.speedMs = 0.0f;
+        double mean;
+        const double depth = depthOf (tuneThrough (p, in), mean);
+        INFO ("Natural 0 %, Speed 0: depth " << depth);
+        REQUIRE (depth < 10.0);
+    }
+}
+
+TEST_CASE ("Tune: a pitch hovering on a note boundary does not flip notes")
+{
+    const double sr = 48000.0;
+    const auto in = vibratoVowel (144000, (float) (kD3 * std::pow (2.0, 50.0 / 1200.0)), 15.0, 1.0, sr);
+    int changes = 0, last = -1, seen = 0;
+    bool onlyDorDsharp = true;
+    const auto out = tuneThrough (tuneP(), in, sr, [&] (size_t i, Tune& t)
+    {
+        if (i < at (0.4)) return;
+        const int n = t.targetMidi();
+        if (n < 0) return;
+        ++seen;
+        onlyDorDsharp = onlyDorDsharp && (n == 50 || n == 51);
+        if (last >= 0 && n != last) ++changes;
+        last = n;
+    });
+    INFO ("blocks with a target " << seen << ", changes " << changes);
+    REQUIRE (seen > 100);
+    REQUIRE (onlyDorDsharp);
+    REQUIRE (changes <= 1);
+    REQUIRE (maxStep (out.l) < 1.5f * maxStep (in.l) + 0.005f);
+}
+
+TEST_CASE ("Tune: within Tolerance the voice passes untouched")
+{
+    const double sr = 48000.0;
+    const size_t lat = (size_t) VoiceCore::latencyFor (sr);
+    {
+        const auto in = vowel (96000, (float) (kD3 * std::pow (2.0, 10.0 / 1200.0)), sr);
+        auto p = tuneP();
+        p.tolCents = 15.0f;
+        const auto out = tuneThrough (p, in);
+        float worst = 0.0f;
+        for (size_t i = lat; i < in.l.size(); ++i) worst = std::max (worst, std::fabs (out.l[i] - in.l[i - lat]));
+        INFO ("worst difference " << worst);
+        REQUIRE (worst < 1.0e-6f);
+    }
+    {
+        const auto in = vowel (96000, (float) (kD3 * std::pow (2.0, 20.0 / 1200.0)), sr);
+        auto p = tuneP();
+        p.tolCents = 15.0f;
+        const auto st = centsStat (tuneThrough (p, in).l, sr, at (0.5) + lat, at (1.9), kD3);
+        INFO ("20 cents sharp, Tolerance 15: mean " << st.mean);
+        REQUIRE (st.n > 10);
+        REQUIRE (std::fabs (st.mean) < 3.0);
+    }
+}
+
+TEST_CASE ("Tune: Key, Scale and the Custom note set choose the target")
+{
+    using S = Tune::Scale;
+    const std::uint16_t none = 0x0FFF;
+    REQUIRE (Tune::targetNote (61.3f, -1, 0, S::major, none, 0.0f) == 62);
+    REQUIRE (Tune::targetNote (63.4f, -1, 0, S::harmonicMinor, none, 0.0f) == 63);
+    REQUIRE (Tune::targetNote (60.4f, -1, 0, S::chromatic, none, 0.0f) == 60);
+    REQUIRE (Tune::targetNote (60.6f, -1, 0, S::chromatic, none, 0.0f) == 61);
+    REQUIRE (Tune::targetNote (61.5f, -1, 0, S::chromatic, none, 0.0f) == 62);   // a tie goes up (v0.4 Ruling A7)
+    REQUIRE (Tune::targetNote (61.0f, -1, 0, S::major, none, 0.0f) == 62);       // tie between C and D goes up
+    REQUIRE (Tune::targetNote (61.3f, -1, 2, S::major, none, 0.0f) == 61);       // D major has C#
+    REQUIRE (Tune::targetNote (61.3f, -1, 0, S::blues, none, 0.0f) == 60);
+    REQUIRE (Tune::targetNote (63.3f, -1, 0, S::wholeTone, none, 0.0f) == 64);
+    const std::uint16_t ceg = (1u << 0) | (1u << 4) | (1u << 7);
+    REQUIRE (Tune::targetNote (62.9f, -1, 0, S::custom, ceg, 0.0f) == 64);
+    REQUIRE (Tune::targetNote (61.9f, -1, 0, S::custom, ceg, 0.0f) == 60);
+    REQUIRE (Tune::targetNote (62.0f, -1, 0, S::custom, ceg, 0.0f) == 64);
+    REQUIRE (Tune::targetNote (74.6f, -1, 5, S::custom, ceg, 0.0f) == 76);        // a Custom set is absolute: the key does not move it
+    REQUIRE (Tune::targetNote (62.6f, -1, 0, S::custom, 0, 0.0f) == -1);          // an empty set means no correction
+    REQUIRE (Tune::targetNote (62.6f, 62, 0, S::custom, 0, 20.0f) == -1);
+    // hysteresis: the old note is kept until the pitch is past the boundary by h
+    REQUIRE (Tune::targetNote (62.6f, 62, 0, S::chromatic, none, 20.0f) == 62);   // 10 cents past the 62.5 boundary < 20
+    REQUIRE (Tune::targetNote (62.6f, -1, 0, S::chromatic, none, 20.0f) == 63);   // no old note: the nearest
+    REQUIRE (Tune::targetNote (62.75f, 62, 0, S::chromatic, none, 20.0f) == 63);  // 25 cents past
+    REQUIRE (Tune::targetNote (61.4f, 62, 0, S::chromatic, none, 20.0f) == 62);   // below: 62 -> 61 boundary 61.5, 10 past
+    REQUIRE (Tune::targetNote (61.2f, 62, 0, S::chromatic, none, 20.0f) == 61);
+    REQUIRE (Tune::targetNote (63.0f, 62, 0, S::major, none, 20.0f) == 62);       // C major: 62 to 64, boundary 63, so 63.0 stays 62
+    REQUIRE (Tune::targetNote (63.3f, 62, 0, S::major, none, 20.0f) == 64);       // 30 cents past the boundary 63: moves
+}
+
+TEST_CASE ("Tune: correction keeps the formants within 4 %")
+{
+    const double sr = 48000.0;
+    const auto in = vowel (96000, 150.0f, sr);
+    auto p = tuneP();
+    p.scale = Tune::Scale::custom;
+    p.customMask = 1u << 1; // C# only: 150 Hz (MIDI 50.5) goes to C#3 = 138.59 Hz
+    const auto out = tuneThrough (p, in);
+    const size_t lat = (size_t) VoiceCore::latencyFor (sr);
+    const float f0Out = (float) (440.0 * std::pow (2.0, (49.0 - 69.0) / 12.0));
+    REQUIRE (yinHz (out.l, at (1.0), at (1.9), sr) == Approx (f0Out).epsilon (0.01));
+    // envelopePeakHz samples the envelope only at the harmonics, so its reading depends on f0; the input's formants are the fixed 700 Hz
+    // and 1.2 kHz humps, so the reference is the same vowel sung at the target pitch (what a singer on that note would give).
+    const auto ref = vowel (96000, f0Out, sr);
+    const float pRef = envelopePeakHz (ref.l, f0Out, at (1.0), at (1.9), sr);
+    const float pIn = envelopePeakHz (in.l, 150.0f, at (1.0) - lat, at (1.9) - lat, sr);
+    const float pOut = envelopePeakHz (out.l, f0Out, at (1.0), at (1.9), sr);
+    INFO ("envelope peak: input " << pIn << ", vowel sung at the target " << pRef << ", output " << pOut);
+    REQUIRE (pOut == Approx (pRef).epsilon (0.04));
+    REQUIRE (pOut == Approx (pIn).epsilon (0.08));
+}
+
+TEST_CASE ("Tune: noise and breaths pass unshifted and do not warble")
+{
+    const double sr = 48000.0;
+    const size_t lat = (size_t) VoiceCore::latencyFor (sr);
+    {
+        const auto in = whiteFs (96000, 0.2f, sr);
+        const auto out = tuneThrough (tuneP(), in);
+        REQUIRE (xcorrLag (out.l, in.l, (int) lat - 8, (int) lat + 8, at (0.5), at (1.5)) == (int) lat);
+        REQUIRE (autocorrMax (out.l, at (0.5), at (1.5), 20, 800) < 0.1f);
+        const float dbDiff = gainToDb (rms (out.l, at (0.5), at (1.5)) / rms (in.l, at (0.5) - lat, at (1.5) - lat));
+        INFO ("noise level change " << dbDiff << " dB");
+        REQUIRE (std::fabs (dbDiff) < 1.0f);
+    }
+    {
+        Speech sp (sr);
+        const auto out = tuneThrough (tuneP(), sp.s);
+        const size_t a = at (0.62), b = at (0.68);
+        REQUIRE (autocorrMax (out.l, a + lat, b + lat, 40, 600) < 0.1f);
+        const float dbDiff = gainToDb (rms (out.l, a + lat, b + lat) / rms (sp.s.l, a, b));
+        INFO ("fricative level change " << dbDiff << " dB");
+        REQUIRE (std::fabs (dbDiff) < 1.0f);
+    }
+}
+
+TEST_CASE ("Tune: latency() equals the shared latency and Mix 0 is the input delayed exactly")
+{
+    for (double sr : { 44100.0, 48000.0, 96000.0 })
+    {
+        Tune t;
+        t.setParams (tuneP());
+        t.prepare (sr, kBlock);
+        REQUIRE (t.latency() == Morph::latencyFor (sr));
+        if (sr == 48000.0) REQUIRE (t.latency() == 1088);
+        auto p = tuneP();
+        p.mix = 0.0f;
+        const auto in = vowel ((int) sr, 150.0f, sr);
+        const auto out = tuneThrough (p, in, sr);
+        const size_t lat = (size_t) t.latency();
+        float worst = 0.0f;
+        for (size_t i = 0; i < in.l.size(); ++i)
+        {
+            const float ref = i < lat ? 0.0f : in.l[i - lat];
+            worst = std::max ({ worst, std::fabs (out.l[i] - ref), std::fabs (out.r[i] - ref) });
+        }
+        INFO ("sr " << sr);
+        REQUIRE (worst == 0.0f);
+    }
+}
+
+TEST_CASE ("Tune: a held MIDI key becomes the target")
+{
+    const double sr = 48000.0;
+    const auto in = vowel (96000, 155.0f, sr);
+    auto p = tuneP();
+    p.midiTarget = true;
+    const auto out = tuneThrough (p, in, sr, [] (size_t i, Tune& t) { if (i == 0) t.noteOn (50); });
+    const size_t lat = (size_t) VoiceCore::latencyFor (sr);
+    const auto st = centsStat (out.l, sr, at (0.5) + lat, at (1.9), kD3);
+    INFO ("mean " << st.mean << " worst " << st.worst);
+    REQUIRE (st.n > 10);
+    REQUIRE (std::fabs (st.mean) < 3.0);
+}
+
+TEST_CASE ("Tune: silent, DC-free, finite and lets go at 44.1, 48 and 96 kHz")
+{
+    for (double sr : { 44100.0, 48000.0, 96000.0 })
+        for (int setting = 0; setting < 2; ++setting)
+        {
+            auto p = tuneP();
+            p.throat = setting == 0 ? 1.2f : 0.85f;
+            p.natural = setting == 0 ? 0.0f : 1.0f;
+            p.speedMs = setting == 0 ? 0.0f : 80.0f;
+            INFO ("sr " << sr << " setting " << setting);
+            Tune t;
+            t.setParams (p);
+            t.prepare (sr, kBlock);
+            const int s1 = (int) sr;
+            auto a = Stereo (s1);
+            run (t, a);
+            REQUIRE (peak (a.l) < 1e-6f);
+            REQUIRE (peak (a.r) < 1e-6f);
+            auto b = squareFs (s1, sr);
+            run (t, b);
+            REQUIRE (allFinite (b));
+            REQUIRE (peak (b.l) < 4.0f);
+            auto c = dcFs (2 * s1, 0.5f);
+            run (t, c);
+            REQUIRE (allFinite (c));
+            double mean = 0.0;
+            for (int i = s1; i < 2 * s1; ++i) mean += c.l[(size_t) i];
+            // Ruling (Task 5): the Tolerance identity path is the raw delayed input (test 5, 1e-6), so a DC offset passes like it does at
+            // Mix 0; the check is that DC is not amplified and nothing else is added.
+            REQUIRE (std::fabs (mean / s1) < 0.5 + 1e-3);
+            auto d = Stereo (s1);
+            run (t, d);
+            REQUIRE (peak (d.l, (size_t) s1 / 2) < 1e-6f);
+            REQUIRE (peak (d.r, (size_t) s1 / 2) < 1e-6f);
+        }
+}
+
+TEST_CASE ("Tune: correction with Throat 120 % processes 1 s of 48 kHz stereo in under 250 ms")
+{
+    auto p = tuneP();
+    p.throat = 1.2f;
+    p.natural = 0.5f;
+    Tune t;
+    t.setParams (p);
+    t.prepare (48000.0, kBlock);
+    auto s = vowel (48000, (float) (kD3 * std::pow (2.0, 30.0 / 1200.0)), 48000.0);
+    const auto t0 = std::chrono::steady_clock::now();
+    run (t, s);
+    const double ms = std::chrono::duration<double, std::milli> (std::chrono::steady_clock::now() - t0).count();
+    WARN ("Tune CPU (lead, Throat 120 %) " << ms << " ms per 1 s");
+    REQUIRE (ms < 250.0);
 }
