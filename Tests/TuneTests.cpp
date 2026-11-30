@@ -546,3 +546,421 @@ TEST_CASE ("Tune: correction with Throat 120 % processes 1 s of 48 kHz stereo in
     WARN ("Tune CPU (lead, Throat 120 %) " << ms << " ms per 1 s");
     REQUIRE (ms < 250.0);
 }
+
+// ---------------------------------------------------------------------------------------------------------------------------
+// Task 6: harmony voices
+namespace
+{
+double midiHz (double m) { return 440.0 * std::pow (2.0, (m - 69.0) / 12.0); }
+
+/** A harmony setup: voices on with the given intervals (steps / chord position / semitones by source), key C, correction on. */
+Tune::Params harmP (int source, std::initializer_list<int> intervals, Tune::Scale scale = Tune::Scale::chromatic)
+{
+    auto p = tuneP();
+    p.scale = scale;
+    p.hSource = source;
+    int k = 0;
+    for (int iv : intervals)
+    {
+        p.h[k].on = true;
+        p.h[k].interval = iv;
+        p.h[k].levelDb = -6.0f;
+        ++k;
+    }
+    return p;
+}
+
+Stereo harmThrough (const Tune::Params& p, Stereo in, int solo = -1, const std::function<void (size_t, Tune&)>& before = {}, double sr = 48000.0)
+{
+    Tune t;
+    t.setParams (p);
+    t.prepare (sr, kBlock);
+    t.setSoloVoice (solo);
+    run (t, in, [&] (size_t i) { if (before) before (i, t); });
+    REQUIRE (t.droppedGrains() == 0);
+    return in;
+}
+
+/** `vowel` with its two formant humps at f1 and f2 (widths 150 and 200 Hz times `widthScale`), peak 0.3. With the usual 700 Hz first
+    formant the fundamental of a note above about 300 Hz is 20-30 dB under the second harmonic, and the v0.5 YIN tracker (threshold
+    0.1) reads the octave (measured: E4 read as E5, MIDI 76), so tests that sing E4 or higher use a lower first formant. */
+Stereo vowelF (int n, float f0, double sr, double f1, double f2, double widthScale = 1.0)
+{
+    std::vector<double> a;
+    for (int k = 1; (double) k * f0 < 6000.0; ++k)
+    {
+        const double hz = (double) k * f0;
+        const double e1 = (hz - f1) / (150.0 * widthScale), e2 = (hz - f2) / (200.0 * widthScale);
+        a.push_back (std::exp (-e1 * e1) + 0.6 * std::exp (-e2 * e2) + 0.05);
+    }
+    Stereo s (n);
+    double pk = 0.0;
+    for (int i = 0; i < n; ++i)
+    {
+        double y = 0.0;
+        for (size_t k = 0; k < a.size(); ++k) y += a[k] * std::sin (kTwoPi * (double) (k + 1) * f0 * i / sr);
+        s.l[(size_t) i] = (float) y;
+        pk = std::max (pk, std::fabs (y));
+    }
+    const float g = (float) (0.3 / pk);
+    for (int i = 0; i < n; ++i) s.l[(size_t) i] *= g, s.r[(size_t) i] = s.l[(size_t) i];
+    return s;
+}
+
+/** Strongest spectral peak within +-5 % of hz over [from, to); 0 when it is under 3 % of the strongest peak of 80-2000 Hz. */
+float peakNear (const std::vector<float>& v, size_t from, size_t to, double sr, float hz)
+{
+    const auto all = spectralPeaks (v, from, to, sr, 80.0f, 2000.0f);
+    const auto near = spectralPeaks (v, from, to, sr, hz * 0.95f, hz * 1.05f);
+    if (all.empty() || near.empty() || near[0].mag < 0.03f * all[0].mag) return 0.0f;
+    return near[0].hz;
+}
+
+/** Vowel sung as phase-continuous steps: segments of (end second, f0). Peak 0.3. */
+Stereo steppedVowel (std::initializer_list<std::pair<double, float>> segs, double sr, double f1 = 700.0, double f2 = 1200.0)
+{
+    const int n = (int) (std::prev (segs.end())->first * sr);
+    Stereo s (n);
+    double ph = 0.0, pk = 0.0;
+    for (int i = 0; i < n; ++i)
+    {
+        const double t = (double) i / sr;
+        float f0 = std::prev (segs.end())->second;
+        for (const auto& sg : segs) if (t < sg.first) { f0 = sg.second; break; }
+        double y = 0.0;
+        for (int k = 1; (double) k * f0 * 1.1 < 6000.0; ++k)
+        {
+            const double hz = (double) k * f0, e1 = (hz - f1) / 150.0, e2 = (hz - f2) / 200.0;
+            y += (std::exp (-e1 * e1) + 0.6 * std::exp (-e2 * e2) + 0.05) * std::sin ((double) k * ph);
+        }
+        s.l[(size_t) i] = (float) y;
+        pk = std::max (pk, std::fabs (y));
+        ph += kTwoPi * (double) f0 / sr;
+    }
+    const float g = (float) (0.3 / pk);
+    for (int i = 0; i < n; ++i) s.l[(size_t) i] *= g, s.r[(size_t) i] = s.l[(size_t) i];
+    return s;
+}
+
+/** Largest normalised cross-correlation of a and b over lags in [-lagMax, lagMax] and i in [from, to). */
+float maxXcorr (const std::vector<float>& a, const std::vector<float>& b, int lagMax, size_t from, size_t to)
+{
+    double best = -1.0;
+    for (int lag = -lagMax; lag <= lagMax; ++lag)
+    {
+        double ab = 0.0, aa = 0.0, bb = 0.0;
+        for (size_t i = from; i < to; ++i)
+        {
+            const double x = a[i], y = b[(size_t) ((long) i - lag)];
+            ab += x * y; aa += x * x; bb += y * y;
+        }
+        best = std::max (best, ab / std::sqrt (aa * bb + 1.0e-30));
+    }
+    return (float) best;
+}
+
+/** Time (samples) where the 50 Hz RMS envelope first reaches half its level at 1.8-2.0 s, searching from 0.45 s. */
+double halfRise (const std::vector<float>& v, double sr)
+{
+    const auto e = rmsEnvelope (v, sr);
+    double plateau = 0.0;
+    for (size_t i = at (1.8, sr); i < at (2.0, sr); ++i) plateau += e[i];
+    plateau /= (double) (at (2.0, sr) - at (1.8, sr));
+    for (size_t i = at (0.45, sr); i < e.size(); ++i)
+        if (e[i] >= 0.5 * plateau)
+        {
+            const double a = e[i - 1], b = e[i];
+            return (double) (i - 1) + (0.5 * plateau - a) / std::max (b - a, 1.0e-12);
+        }
+    return -1.0;
+}
+
+/** RMS (cents) of YIN frames against a fixed reference f0 over [from, to). */
+double devRms (const std::vector<float>& v, double sr, size_t from, size_t to, double refHz, int& frames)
+{
+    double acc = 0.0;
+    frames = 0;
+    for (const auto& f : yinTrack (v, sr, from, to))
+    {
+        const double c = centsOf (f.hz, refHz);
+        acc += c * c;
+        ++frames;
+    }
+    return frames > 0 ? std::sqrt (acc / frames) : 1.0e9;
+}
+
+float bandDb (const std::vector<float>& v, size_t from, size_t to, double sr, float lo, float hi)
+{
+    double sum = 0.0;
+    for (float f = lo; f <= hi; f += 100.0f) { const double a = (double) level (v, f, from, to, sr); sum += a * a; }
+    return (float) (10.0 * std::log10 (sum + 1.0e-20));
+}
+} // namespace
+
+TEST_CASE ("Harmony: Scale source plays diatonic thirds and fifths in the key")
+{
+    const double sr = 48000.0;
+    // the statics
+    {
+        const std::uint16_t none = 0;
+        using S = Tune::Scale;
+        REQUIRE (Tune::diatonicShift (62, 2, 0, S::major, none) == 65);
+        REQUIRE (Tune::diatonicShift (62, 4, 0, S::major, none) == 69);
+        REQUIRE (Tune::diatonicShift (64, 2, 0, S::major, none) == 67);
+        REQUIRE (Tune::diatonicShift (64, 4, 0, S::major, none) == 71);
+        REQUIRE (Tune::diatonicShift (62, -3, 0, S::major, none) == 57);
+        REQUIRE (Tune::diatonicShift (62, 0, 0, S::major, none) == 62);
+    }
+    auto topTwo = [&] (const Stereo& out, float lo = 330.0f, float hi = 470.0f)
+    {
+        auto pk = spectralPeaks (out.l, at (1.2), at (2.2), sr, lo, hi);
+        std::vector<float> hz;
+        for (const auto& q : pk)
+        {
+            bool dup = false;
+            for (float h : hz) dup = dup || std::fabs (h - q.hz) < 15.0f;
+            if (! dup) hz.push_back (q.hz);
+            if (hz.size() == 2) break;
+        }
+        std::sort (hz.begin(), hz.end());
+        return hz;
+    };
+    auto check = [&] (const Tune::Params& p, double f0, double a, double b, float lo, float hi, double f1)
+    {
+        const auto out = harmThrough (p, vowelF (120000, (float) f0, sr, f1, 1200.0));
+        const auto hz = topTwo (out, lo, hi);
+        INFO ("expect " << a << " and " << b);
+        REQUIRE (hz.size() == 2);
+        REQUIRE (hz[0] == Approx (a).epsilon (0.01));
+        REQUIRE (hz[1] == Approx (b).epsilon (0.01));
+    };
+    auto major = harmP (0, { 2, 4 }, Tune::Scale::major);
+    check (major, midiHz (62), 349.23, 440.00, 330.0f, 470.0f, 700.0);
+    check (major, midiHz (64), 392.00, 493.88, 340.0f, 520.0f, 400.0); // the lead's own E4 sits just below this band; F1 400 Hz: see vowelF
+    auto fixed = harmP (3, { 4 });
+    {
+        const auto out = harmThrough (fixed, vowel (120000, (float) midiHz (62), sr));
+        const auto pk = spectralPeaks (out.l, at (1.2), at (2.2), sr, 330.0f, 470.0f);
+        REQUIRE (! pk.empty());
+        REQUIRE (pk[0].hz == Approx (369.99).epsilon (0.01));
+    }
+    {
+        auto notes = harmP (2, { 0, 0 });
+        const auto out = harmThrough (notes, vowel (120000, (float) midiHz (62), sr), -1, [] (size_t i, Tune& t) { if (i == 0) { t.noteOn (64); t.noteOn (67); } });
+        const auto hz = topTwo (out, 320.0f, 470.0f);
+        REQUIRE (hz.size() == 2);
+        REQUIRE (hz[0] == Approx (329.63).epsilon (0.01));
+        REQUIRE (hz[1] == Approx (392.00).epsilon (0.01));
+    }
+}
+
+TEST_CASE ("Harmony: every voice keeps the singer's formants within 4 %")
+{
+    const double sr = 48000.0;
+    const auto in = vowel (96000, 150.0f, sr);
+    for (int iv : { 4, 7, -5, 12, -12 })
+        for (float throat : { 1.0f, 1.1f, 1.2f })
+        {
+            auto p = harmP (3, { iv });
+            p.h[0].throat = throat;
+            p.vary = 0.0f;
+            const auto out = harmThrough (p, in, 1);
+            const float f0Out = (float) midiHz (50 + iv);
+            INFO ("interval " << iv << " throat " << throat);
+            REQUIRE (yinHz (out.l, at (1.0), at (1.9), sr) == Approx (f0Out).epsilon (0.01));
+            // reference: the vowel sung at the target pitch with its formants moved by the tract ratio (humps at F / throat, widths / throat),
+            // measured the same way (envelopePeakHz reads the envelope only at the harmonics, so a bare 700 / throat would not be comparable)
+            const auto ref = vowelF (96000, f0Out, sr, 700.0 / throat, 1200.0 / throat, 1.0 / throat);
+            if (f0Out < 250.0f)
+            {
+                const float pRef = envelopePeakHz (ref.l, f0Out, at (1.0), at (1.9), sr);
+                const float pOut = envelopePeakHz (out.l, f0Out, at (1.0), at (1.9), sr);
+                INFO ("reference " << pRef << " output " << pOut);
+                // Ruling (Task 6): Throat 100 % and 120 % within 4 % as in Task 4. At 110 % the shared 257-tap FIR moves the 150 Hz input's envelope
+                // by about 1/1.19 (the lead does the same: 598 vs 608 at f0 147 Hz), which a comb of 73-110 Hz reads as 7-8 % low: 10 % there.
+                REQUIRE (pOut == Approx (pRef).epsilon (throat == 1.1f ? 0.10 : 0.04));
+            }
+            else
+            {
+                // a comb of 294 Hz has 3 harmonics under F1 and F2, too sparse for a peak reading (it reads 587 or 1175 for the same vowel):
+                // compare the harmonics' levels with the reference instead, after removing the overall level (voice level and pan)
+                double sum = 0.0, worst = 0.0;
+                std::vector<double> d;
+                float top = 0.0f;
+                for (int h = 1; (float) h * f0Out < 2500.0f; ++h) top = std::max (top, level (ref.l, (float) h * f0Out, at (1.0), at (1.9), sr));
+                for (int h = 1; (float) h * f0Out < 2500.0f; ++h)
+                {
+                    const float b = level (ref.l, (float) h * f0Out, at (1.0), at (1.9), sr), a = level (out.l, (float) h * f0Out, at (1.0), at (1.9), sr);
+                    if (b > 0.1f * top) { d.push_back (20.0 * std::log10 (a / b)); sum += d.back(); }
+                }
+                REQUIRE (d.size() >= 3);
+                for (double x : d) worst = std::max (worst, std::fabs (x - sum / (double) d.size()));
+                INFO ("harmonic levels vs the reference: worst deviation " << worst << " dB");
+                REQUIRE (worst <= 3.0);
+            }
+        }
+}
+
+TEST_CASE ("Harmony: two unison doubles are not copies of each other")
+{
+    const double sr = 48000.0;
+    const auto in = vowel (144000, (float) midiHz (62), sr);
+    for (float vary : { 0.4f, 0.0f })
+    {
+        auto p = harmP (3, { 0, 0 });
+        p.vary = vary;
+        const auto a = harmThrough (p, in, 1), b = harmThrough (p, in, 2);
+        const float c = maxXcorr (a.l, b.l, (int) (0.040 * sr), at (0.5), at (2.5));
+        WARN ("unison doubles, Variation " << vary << ": max normalised cross-correlation " << c);
+        if (vary > 0.0f) REQUIRE (c < 0.7f);
+        else REQUIRE (c > 0.95f);
+    }
+}
+
+TEST_CASE ("Harmony: Variation gives natural drift and onset lag, different for every voice")
+{
+    const double sr = 48000.0;
+    const double f0 = midiHz (62);
+    Stereo in (at (4.5)), tail = vibratoVowel ((int) at (4.0), (float) f0, 0.0, 5.0, sr);
+    for (size_t i = 0; i < tail.l.size(); ++i) in.l[at (0.5) + i] = in.r[at (0.5) + i] = tail.l[i];
+    const int steps[4] = { 2, 4, -3, 0 };
+    const double target[4] = { midiHz (65), midiHz (69), midiHz (57), midiHz (62) };
+    // Ruling (Task 6): the lag is measured against the same voice at Variation 0 (the exact voice), because a PSOLA voice starts
+    // 1-4 ms after the lead anyway (its grains are Hann windows of 2 periods; the lead passes the input itself at an onset).
+    double base[4] = { 0, 0, 0, 0 };
+    for (float vary : { 0.0f, 1.0f })
+    {
+        auto p = harmP (0, { 2, 4, -3, 0 }, Tune::Scale::major);
+        p.vary = vary;
+        const auto lead = harmThrough (p, in, 0);
+        const double cl = halfRise (lead.l, sr);
+        REQUIRE (cl > 0.0);
+        double lag[4];
+        for (int k = 0; k < 4; ++k)
+        {
+            const auto out = harmThrough (p, in, k + 1);
+            int frames = 0;
+            const double dev = devRms (out.l, sr, at (1.2), at (4.4), target[k], frames);
+            const double vsLead = (halfRise (out.l, sr) - cl) * 1000.0 / sr;
+            if (vary == 0.0f) base[k] = vsLead;
+            lag[k] = vsLead - base[k];
+            INFO ("voice " << k << " step " << steps[k] << " Variation " << vary << ": deviation " << dev << " cents over " << frames << " frames, lag " << lag[k] << " ms (vs lead " << vsLead << ")");
+            WARN ("voice " << k << " Variation " << vary << ": drift " << dev << " cents RMS, onset lag " << lag[k] << " ms (vs lead " << vsLead << ")");
+            REQUIRE (frames > 50);
+            if (vary > 0.0f) { REQUIRE (dev >= 3.0); REQUIRE (dev <= 12.0); REQUIRE (lag[k] >= 8.0); REQUIRE (lag[k] <= 40.0); }
+            else { REQUIRE (dev < 1.0); REQUIRE (std::fabs (vsLead) < 2.5); }
+        }
+        if (vary > 0.0f)
+            for (int a = 0; a < 4; ++a)
+                for (int b = a + 1; b < 4; ++b) REQUIRE (std::fabs (lag[a] - lag[b]) >= 4.0);
+    }
+}
+
+TEST_CASE ("Harmony: consonants are not stacked")
+{
+    const double sr = 48000.0;
+    Speech sp (sr);
+    const size_t lat = (size_t) VoiceCore::latencyFor (sr);
+    auto p = harmP (3, { 4, 7, -5, 12 });
+    for (auto& v : p.h) v.levelDb = 0.0f;
+    const auto four = harmThrough (p, sp.s);
+    auto q = p;
+    for (auto& v : q.h) v.on = false;
+    const auto lead = harmThrough (q, sp.s);
+    const size_t a = at (0.61) + lat, b = at (0.69) + lat;
+    const float dFric = bandDb (four.l, a, b, sr, 4000.0f, 12000.0f) - bandDb (lead.l, a, b, sr, 4000.0f, 12000.0f);
+    WARN ("4-12 kHz over the fricative: four voices vs lead alone " << dFric << " dB");
+    REQUIRE (dFric <= 1.5f);
+    // the voices are really there: in the steady vowel the output is clearly louder than the lead alone
+    const double vow = 20.0 * std::log10 (rms (four.l, at (0.9) + lat, at (1.3) + lat) / rms (lead.l, at (0.9) + lat, at (1.3) + lat));
+    WARN ("vowel: four voices vs lead alone " << vow << " dB");
+    REQUIRE (vow > 1.0);
+}
+
+TEST_CASE ("Harmony: Chord source voice-leads with minimal motion")
+{
+    const double sr = 48000.0;
+    int cT[8], fT[8], nC = 0, nF = 0;
+    Tune::chordTones (0, 0, nullptr, 0, cT, nC);
+    Tune::chordTones (5, 0, nullptr, 0, fT, nF);
+    REQUIRE (nC == 3);
+    REQUIRE (nF == 3);
+    REQUIRE (Tune::voiceLead (64, -1, cT, nC, -1) == 60);
+    REQUIRE (Tune::voiceLead (64, -2, cT, nC, -1) == 55);
+    REQUIRE (Tune::voiceLead (65, -1, fT, nF, 60) == 60);
+    REQUIRE (Tune::voiceLead (65, -2, fT, nF, 55) == 57);
+    REQUIRE (Tune::voiceLead (64, 1, cT, nC, -1) == 67);
+    REQUIRE (Tune::voiceLead (64, 2, cT, nC, -1) == 72);
+    // held keys make the chord (pitch classes), otherwise Root + Quality
+    const int held[3] = { 69, 60, 65 };
+    int hT[8], nH = 0;
+    Tune::chordTones (0, 0, held, 3, hT, nH);
+    REQUIRE (nH == 3);
+    REQUIRE (std::vector<int> (hT, hT + 3) == std::vector<int> { 0, 5, 9 });
+
+    // in the engine: C chord (keys 60 64 67) then F chord (65 69 72); the lead moves E4 -> F4; four voices at positions -2 -1 +1 +2
+    const auto in = steppedVowel ({ { 1.5, (float) midiHz (64) }, { 3.0, (float) midiHz (65) } }, sr, 400.0, 1200.0);
+    auto p = harmP (1, { -2, -1, 1, 2 });
+    p.vary = 0.0f;
+    const double expect[4][2] = { { 55, 57 }, { 60, 60 }, { 67, 69 }, { 72, 72 } };
+    for (int k = 0; k < 4; ++k)
+    {
+        const auto out = harmThrough (p, in, k + 1, [] (size_t i, Tune& t)
+        {
+            if (i == 0) { t.noteOn (60); t.noteOn (64); t.noteOn (67); }
+            if (i >= at (1.5) && i < at (1.5) + kBlock) { t.allNotesOff(); t.noteOn (65); t.noteOn (69); t.noteOn (72); }
+        });
+        const double before = peakNear (out.l, at (1.0), at (1.4), sr, (float) midiHz (expect[k][0])), after = peakNear (out.l, at (2.2), at (2.9), sr, (float) midiHz (expect[k][1]));
+        REQUIRE (before > 0.0);
+        REQUIRE (after > 0.0);
+        const double jump = std::fabs (12.0 * std::log2 (after / before));
+        INFO ("voice " << k << " before " << before << " after " << after << " jump " << jump << " st");
+        REQUIRE (jump <= 5.0);
+        REQUIRE (before == Approx (midiHz (expect[k][0])).epsilon (0.01));
+        REQUIRE (after == Approx (midiHz (expect[k][1])).epsilon (0.01));
+    }
+}
+
+TEST_CASE ("Harmony: voices glide between notes without clicks and the mix stays bounded")
+{
+    const double sr = 48000.0;
+    const auto in = steppedVowel ({ { 1.0, (float) midiHz (62) }, { 2.0, (float) midiHz (64) }, { 3.0, (float) midiHz (67) } }, sr, 400.0, 1200.0);
+    auto p = harmP (0, { 2, 4, -3, 0 }, Tune::Scale::major);
+    const auto four = harmThrough (p, in);
+    auto q = p;
+    for (auto& v : q.h) v.on = false;
+    const auto lead = harmThrough (q, in);
+    const float stepIn = maxStep (in.l), stepOut = maxStep (four.l);
+    const size_t lat = (size_t) VoiceCore::latencyFor (sr);
+    const double db = 20.0 * std::log10 (rms (four.l, at (0.3) + lat, at (2.9)) / rms (lead.l, at (0.3) + lat, at (2.9)));
+    WARN ("max step in " << stepIn << " out " << stepOut << " peak " << peak (four.l) << ", four voices vs lead " << db << " dB");
+    REQUIRE (stepOut < 2.0f * stepIn + 0.02f);
+    REQUIRE (peak (four.l) < 4.0f);
+    REQUIRE (db <= 6.0);
+    REQUIRE (db > 0.5); // the voices are there
+}
+
+TEST_CASE ("Tune: correction plus 4 voices at the worst setting processes 1 s of 48 kHz stereo in under 250 ms")
+{
+    auto p = tuneP();
+    p.speedMs = 0.0f;
+    p.natural = 0.5f;
+    p.hSource = 1;
+    p.vary = 1.0f;
+    p.chordRoot = 0;
+    p.chordQuality = 6;
+    const float th[4] = { 0.8f, 0.95f, 1.08f, 1.25f };
+    const int iv[4] = { -2, -1, 1, 2 };
+    for (int k = 0; k < 4; ++k) { p.h[k].on = true; p.h[k].interval = iv[k]; p.h[k].throat = th[k]; }
+    p.throat = 1.2f;
+    Tune t;
+    t.setParams (p);
+    t.prepare (48000.0, kBlock);
+    auto s = vowel (48000, (float) (kD3 * std::pow (2.0, 30.0 / 1200.0)), 48000.0);
+    const auto t0 = std::chrono::steady_clock::now();
+    run (t, s);
+    const double ms = std::chrono::duration<double, std::milli> (std::chrono::steady_clock::now() - t0).count();
+    WARN ("Tune CPU (lead + 4 voices, worst) " << ms << " ms per 1 s (target <= 200, guard 250)");
+    REQUIRE (t.droppedGrains() == 0);
+    REQUIRE (ms < 250.0);
+}

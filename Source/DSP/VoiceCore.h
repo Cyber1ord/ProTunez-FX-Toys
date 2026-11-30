@@ -321,7 +321,7 @@ public:
         markLp[1].reset();
         std::fill (std::begin (decRing), std::end (decRing), 0.0f);
         numOnsets = 0;
-        bLast = 0.0f;
+        bLast = bvLast = 0.0f;
         now_ = 0.0;
         marks[0] = { 0.0, (float) (0.01 * sr) };
         markHead = 0;
@@ -393,10 +393,15 @@ public:
         float bv = bypSm.next();
         if (std::fabs (bv - bypSm.getTarget()) < 1.0e-5f) { bypSm.snap (bypSm.getTarget()); bv = bypSm.getTarget(); }
         const float bt = robot ? 0.0f : transientWeight (now_ - (double) lookahead);
+        bvLast = bv;
         bLast = std::max (bv, bt);
         return bLast;
     }
     float bypassWeight() const { return bLast; }
+    /** The voicing part of the bypass weight alone (no transient hold), as of the last `advanceBypass`. */
+    float voicingBypass() const { return bvLast; }
+    /** The voicing weight before its 10 ms smoother: 1 = the hop at the output instant is unvoiced (as of the last `updateTargets`). */
+    float voicingTarget() const { return bypSm.getTarget(); }
     float trackedPeriod() const { return tracker.period(); }
 
     /** Number of detector hops recorded since reset (changes when `newestHop()` is a new record) and the newest record (null before the first). */
@@ -462,7 +467,7 @@ private:
     double onsets[kMaxOnsets] {};
     int numOnsets = 0;
     double riseLen = 96.0, fallLen = 720.0, holdLen = 1400.0;
-    float bLast = 0.0f;
+    float bLast = 0.0f, bvLast = 0.0f;
     std::vector<float> hann = std::vector<float> (1025, 0.0f);
     Mark marks[kMaxMarks];
     int markHead = 0, markCount = 0;

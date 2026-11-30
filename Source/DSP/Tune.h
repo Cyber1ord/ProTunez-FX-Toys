@@ -6,11 +6,17 @@
 // (a new note needs the pitch past the boundary by h = max (20 cents, Tolerance) for 30 ms). The correction e moves s towards the
 // note with a first-order glide (time constant Speed). The output pitch is c + a * (e - (1 - Natural) * (c - s)); `a` is 0 inside
 // Tolerance, where the ratio is exactly 1 and the voice takes the exact delayed-input path.
+// Harmony (Task 6, Rulings 7-9): up to four more mono PSOLA voices on the same VoiceCore, each with its own VTLN FIR, drift, vibrato, glide,
+// onset lag and level wander (Humanise.h). A voice's note comes from the lead's corrected note (Scale, Chord, Notes or Fixed source);
+// its pitch is the glided note plus the lead's vibrato part (blended with its own by Variation). Voices are multiplied by 1 - b (the
+// shared unvoiced / transient bypass weight) so consonants come from the lead only. They add no latency (the onset lag is a musical
+// delay of the harmony only).
 // Methods: YIN (de Cheveigne and Kawahara 2002); TD-PSOLA (Moulines and Charpentier 1990); VTLN warp (Lee and Rose 1996).
 #pragma once
 
 #include "Common.h"
 #include "Envelope.h"
+#include "Humanise.h"
 #include "VoiceCore.h"
 #include <algorithm>
 #include <atomic>
@@ -37,6 +43,11 @@ public:
         bool midiTarget = false;
         float leadDb = 0;
         float mix = 1.0f;
+        // harmony (Task 6)
+        int hSource = 0; // 0 Scale, 1 Chord, 2 Notes, 3 Fixed
+        struct HVoice { bool on = false; int interval = 0; float levelDb = -6.0f, pan = 0.0f, throat = 1.0f; } h[4];
+        float vary = 0.4f;
+        int chordRoot = 0, chordQuality = 0;
     };
 
     /** Absolute pitch-class mask (bit 0 = C) of a scale in a key; Custom ignores the key. 0 = no notes. */
@@ -88,14 +99,82 @@ public:
         return best;
     }
 
+    /** `steps` scale degrees from the lead note within the scale (the lead note itself need not be in it). No notes = semitones. */
+    static int diatonicShift (int leadNote, int steps, int key, Scale s, std::uint16_t mask)
+    {
+        const unsigned m = scaleMask (key, s, mask);
+        if (m == 0) return leadNote + steps;
+        auto in = [m] (int n) { return (m & (1u << (((n % 12) + 12) % 12))) != 0; };
+        int n = leadNote;
+        const int dir = steps > 0 ? 1 : -1;
+        for (int i = 0; i < std::abs (steps); ++i)
+            do n += dir; while (! in (n));
+        return n;
+    }
+
+    /** Chord tones as pitch classes (0-11, ascending): the held keys if any, else Root + Quality
+        (0 maj, 1 min, 2 dim, 3 aug, 4 sus2, 5 sus4, 6 dom7, 7 maj7, 8 min7). */
+    static void chordTones (int root, int quality, const int* heldNotes, int nHeld, int out[8], int& nOut)
+    {
+        static constexpr unsigned q[9] = {
+            (1u << 0) | (1u << 4) | (1u << 7), (1u << 0) | (1u << 3) | (1u << 7), (1u << 0) | (1u << 3) | (1u << 6),
+            (1u << 0) | (1u << 4) | (1u << 8), (1u << 0) | (1u << 2) | (1u << 7), (1u << 0) | (1u << 5) | (1u << 7),
+            (1u << 0) | (1u << 4) | (1u << 7) | (1u << 10), (1u << 0) | (1u << 4) | (1u << 7) | (1u << 11),
+            (1u << 0) | (1u << 3) | (1u << 7) | (1u << 10) };
+        unsigned set = 0;
+        if (nHeld > 0)
+            for (int i = 0; i < nHeld; ++i) set |= 1u << (((heldNotes[i] % 12) + 12) % 12);
+        else
+        {
+            const unsigned r = q[clampv (quality, 0, 8)];
+            for (int i = 0; i < 12; ++i)
+                if (r & (1u << i)) set |= 1u << ((i + root % 12 + 12) % 12);
+        }
+        nOut = 0;
+        for (int pc = 0; pc < 12 && nOut < 8; ++pc)
+            if (set & (1u << pc)) out[nOut++] = pc;
+    }
+
+    /** The chord tone at `position` relative to the lead: the |position|-th tone strictly below (negative) or above (positive) the lead
+        note; 0 = the lead. Minimal motion: when the previous note (>= 0) is more than 6 semitones away, the same tone an octave up or
+        down is taken instead if it is nearer and stays on the same side of the lead. */
+    static int voiceLead (int leadNote, int position, const int* tones, int n, int previous)
+    {
+        if (n <= 0 || position == 0) return leadNote;
+        auto in = [&] (int m)
+        {
+            const int pc = ((m % 12) + 12) % 12;
+            for (int i = 0; i < n; ++i) if (tones[i] == pc) return true;
+            return false;
+        };
+        const int dir = position > 0 ? 1 : -1;
+        int m = leadNote, count = 0;
+        for (int guard = 0; guard < 12 * (std::abs (position) + 1) && count < std::abs (position); ++guard)
+        {
+            m += dir;
+            if (in (m)) ++count;
+        }
+        if (previous >= 0 && std::abs (m - previous) > 6)
+            for (int alt : { m - 12, m + 12 })
+                if (std::abs (alt - previous) < std::abs (m - previous) && (alt - leadNote) * dir > 0) m = alt;
+        return m;
+    }
+
+    /** Test only: -1 = normal, 0 = lead only (no voices), 1..4 = that harmony voice only. */
+    void setSoloVoice (int index) { solo = index; updateRun(); }
+
     void setParams (const Params& np)
     {
         p = np;
         mixSm.setTarget (p.mix);
         tractSm.setTarget (std::log2 (clampv (p.throat, 0.5f, 2.0f)));
         leadGain = p.leadDb == 0.0f ? 1.0f : dbToGain (p.leadDb);
+        updateRun();
+        applyVoiceParams();
+        ++paramsVer;
         if (firstParams)
         {
+            for (auto& v : hv) { v.tractSm.snap (v.tractSm.getTarget()); v.lagSm.snap (v.lagSm.getTarget()); }
             mixSm.snap (p.mix);
             tractSm.snap (tractSm.getTarget());
             snapPending = true;
@@ -110,6 +189,7 @@ public:
         lookahead = VoiceCore::lookaheadFor (sr);
         envN = VoiceCore::fftSizeFor (sr);
         firDelay = envN / 8;
+        stagger = std::max (1, (envN / 4) / (kVoices + 2));
         core.prepare (sr, 1);
         fir.prepare (sr, envN);
         for (auto& d : dryLine) d.allocate (lookahead + firDelay + 8);
@@ -118,7 +198,24 @@ public:
         mixSm.prepare (sr, 20.0f);
         idSm.prepare (sr, 30.0f);
         tractSm.prepare (sr, 20.0f);
+        duckSm.prepare (sr, 1.5f);
         voice.prepare (sr, core);
+        const double ctrlHz = sr / 32.0;
+        for (int k = 0; k < kVoices; ++k)
+        {
+            HState& v = hv[k];
+            v.var = VoiceVariation::forVoice (k);
+            v.voice.prepare (sr, core);
+            v.fir.prepare (sr, envN);
+            v.lagLine.allocate ((int) (0.045 * sr) + 8);
+            v.tractSm.prepare (sr, 20.0f);
+            v.gainSm.prepare (sr, 4.0f);
+            v.lagSm.prepare (sr, 80.0f);
+            v.drift.prepare (ctrlHz, 8.0);
+            v.wander.prepare (ctrlHz, 1.0);
+        }
+        applyVoiceParams();
+        prepared = true;
         firstParams = true;
         reset();
     }
@@ -139,6 +236,26 @@ public:
         lastSerial = core.hopSerial();
         snapPending = true;
         idSm.snap (1.0f);
+        duckSm.snap (1.0f);
+        for (int k = 0; k < kVoices; ++k)
+        {
+            HState& v = hv[k];
+            v.voice.reset();
+            v.fir.reset();
+            v.lagLine.reset();
+            v.tractSm.snap (v.tractSm.getTarget());
+            v.lagSm.snap (v.lagSm.getTarget());
+            v.gainSm.snap (0.0f);
+            v.drift.seed (v.var.driftSeed);
+            v.wander.seed (v.var.wanderSeed);
+            v.hadNote = false;
+            v.vibPhase = 0.0f;
+            v.noteC = 0.0f;
+            v.cacheLn = -2;
+            v.prevNote = -1;
+            v.snapPending = true;
+        }
+        designPhase = 0;
         updateTargets();
     }
 
@@ -175,15 +292,22 @@ public:
             const float idL = dryLine[0].read (lookahead + 1), idR = dryLine[1].read (lookahead + 1); // the raw input: exact when Tolerance holds
             tractSm.next();
             if (std::fabs (tractSm.get() - tractSm.getTarget()) < 1.0e-4f) tractSm.snap (tractSm.getTarget());
-            if (++sinceDesign >= envN / 4) { sinceDesign = 0; designThroat(); }
+            if (++sinceDesign >= envN / 4) { sinceDesign = 0; designPhase = 0; designThroat(); }
+            else ++designPhase;
             fir.tick();
             const float bLast = core.advanceBypass (false);
             const float idEff = idW + (1.0f - idW) * bLast;
-            const float wetL = leadGain * fir.process (0, idEff * idL + (1.0f - idEff) * accL);
-            const float wetR = leadGain * fir.process (1, idEff * idR + (1.0f - idEff) * accR);
+            const float leadMul = solo > 0 ? 0.0f : leadGain;
+            const float wetL = leadMul * fir.process (0, idEff * idL + (1.0f - idEff) * accL);
+            const float wetR = leadMul * fir.process (1, idEff * idR + (1.0f - idEff) * accR);
+            duckSm.setTarget (core.voicingTarget());
+            const float duck = duckSm.next();
+            float hL = 0.0f, hR = 0.0f;
+            for (int k = 0; k < kVoices; ++k)
+                if (hv[k].run) harmonySample (hv[k], k, tOut, Pout, duck, hL, hR);
             const float dryL = dryLine[0].read (lookahead + firDelay + 1), dryR = dryLine[1].read (lookahead + firDelay + 1);
-            left[i] = dryL + m * (wetL - dryL);
-            right[i] = dryR + m * (wetR - dryR);
+            left[i] = dryL + m * (wetL + hL - dryL);
+            right[i] = dryR + m * (wetR + hR - dryR);
             core.advance();
         }
     }
@@ -200,6 +324,7 @@ public:
         noteOff (note);
         if (numNotes == kMaxNotes) { for (int i = 1; i < kMaxNotes; ++i) notes[i - 1] = notes[i]; --numNotes; }
         notes[numNotes++] = note;
+        ++notesVer;
     }
     void noteOff (int note)
     {
@@ -207,14 +332,40 @@ public:
         for (int i = 0; i < numNotes; ++i)
             if (notes[i] != note) notes[k++] = notes[i];
         numNotes = k;
+        ++notesVer;
     }
-    void allNotesOff() { numNotes = 0; }
-    int droppedGrains() const { return voice.droppedGrains(); }
+    void allNotesOff() { numNotes = 0; ++notesVer; }
+    int droppedGrains() const
+    {
+        int d = voice.droppedGrains();
+        for (const auto& v : hv) d += v.voice.droppedGrains();
+        return d;
+    }
 
 private:
     static constexpr int kMaxNotes = 16, kRecs = 64, kRunHops = 3;
     static constexpr float kVibratoHz = 1.5f, kConfirmMs = 30.0f, kMinHystCents = 20.0f;
-    struct Rec { double centre; float outAbs, a, c; }; // c: the hop's own pitch (cents), to tell a glitched hop from the marks' period
+    static constexpr int kVoices = 4;
+    static constexpr float kDriftCents = 8.0f, kWanderDb = 0.7f;
+    struct Rec { double centre; float outAbs, a, c; int note; float vib; }; // c: the hop's own pitch (cents), to tell a glitched hop from the marks' period; note: the lead's note (-1 none); vib: the vibrato part of the output pitch (cents)
+
+    /** One harmony voice: its own PSOLA voice, FIR (Throat), onset-lag line and humanising generators. */
+    struct HState
+    {
+        PsolaVoice voice;
+        FormantFilter fir;
+        DelayLine lagLine;
+        Smoothed tractSm, gainSm, lagSm;
+        PinkDrift drift, wander;
+        VoiceVariation var;
+        float panL = 0.7071f, panR = 0.7071f, noteC = 0.0f, vibPhase = 0.0f;
+        bool run = false, hadNote = false, snapPending = true;
+        int cacheLn = -2, cacheNote = -1, cacheNotesVer = -1, cacheParamsVer = -1, prevNote = -1;
+    };
+    HState hv[kVoices];
+    int solo = -1, notesVer = 0, paramsVer = 0, designPhase = 0;
+    float vibAmp = 0.0f, vibPow = 0.0f;
+    int hLast = -1;
 
     Params p;
     double sr = 48000.0;
@@ -224,9 +375,10 @@ private:
     FormantFilter fir;
     DelayLine dryLine[2];
     OnePoleHP dcIn[2], detHP;
-    Smoothed mixSm, idSm, tractSm;
+    Smoothed mixSm, idSm, tractSm, duckSm;
     float leadGain = 1.0f;
-    bool firstParams = true, snapPending = true;
+    bool firstParams = true, snapPending = true, envOk = false, prepared = false;
+    int stagger = 42;
     int notes[kMaxNotes] {};
     int numNotes = 0;
     std::atomic<float> detCents { 0.0f };
@@ -253,14 +405,16 @@ private:
         curNote = pendNote = -1;
         run = 0;
         prevC = 0.0f;
+        vibPow = vibAmp = 0.0f;
+        hLast = -1;
         tgtMidi.store (-1, std::memory_order_relaxed);
         detCents.store (0.0f, std::memory_order_relaxed);
     }
 
-    void pushRec (double centre, float outAbs, float av, float c)
+    void pushRec (double centre, float outAbs, float av, float c, int note, float vib)
     {
         recHead = (recHead + 1) % kRecs;
-        recs[recHead] = { centre, outAbs, av, c };
+        recs[recHead] = { centre, outAbs, av, c, note, vib };
         recCount = std::min (recCount + 1, kRecs);
     }
 
@@ -289,7 +443,7 @@ private:
             if (unvoicedFor > 0.15 * sr) { inited = false; wasActive = false; curNote = pendNote = -1; tgtMidi.store (-1, std::memory_order_relaxed); }
             const Rec* last = recCount > 0 ? &recs[recHead] : nullptr;
             run = 0;
-            pushRec (h.centre, last ? last->outAbs : 0.0f, last ? last->a : 0.0f, last ? last->c : 0.0f);
+            pushRec (h.centre, last ? last->outAbs : 0.0f, last ? last->a : 0.0f, last ? last->c : 0.0f, last ? last->note : -1, last ? last->vib : 0.0f);
             return;
         }
         unvoicedFor = 0.0;
@@ -302,8 +456,8 @@ private:
         if (run < kRunHops)
         {
             const Rec* last = recCount > 0 ? &recs[recHead] : nullptr;
-            if (inited && last) pushRec (h.centre, last->outAbs, last->a, last->c);
-            else pushRec (h.centre, c, 0.0f, c);
+            if (inited && last) pushRec (h.centre, last->outAbs, last->a, last->c, last->note, last->vib);
+            else pushRec (h.centre, c, 0.0f, c, -1, 0.0f);
             return;
         }
         const bool fresh = ! inited, first = fresh || std::fabs (c - s3) > 600.0f;
@@ -333,6 +487,14 @@ private:
             }
         }
         tgtMidi.store (curNote, std::memory_order_relaxed);
+        // the note the harmonies are built on: the corrected note, else the nearest note of the scale (held at the boundaries)
+        int hn = curNote;
+        if (hn < 0)
+        {
+            hn = targetNote (midi, hLast, p.key, p.scale, p.customMask, hyst);
+            if (hn < 0) hn = (int) std::lround (midi);
+        }
+        hLast = hn;
 
         // correction
         const float err = curNote >= 0 ? 100.0f * (float) curNote - s3 : 0.0f;
@@ -362,15 +524,22 @@ private:
                 const float em = tauMs < 0.5f ? eT : eT * (1.0f - std::exp (-(float) (elapsed / (0.001 * (double) tauMs * sr))));
                 r.a = aT;
                 r.outAbs = aT > 0.0f ? r.c + aT * (em - (1.0f - nat) * (r.c - s3)) : r.c;
+                r.note = hn;
+                r.vib = (r.c - s3) * (1.0f - aT * (1.0f - nat));
             }
         }
-        const float d = a * (e - (1.0f - clampv (p.natural, 0.0f, 1.0f)) * (c - s3));
+        const float natC = clampv (p.natural, 0.0f, 1.0f);
+        const float d = a * (e - (1.0f - natC) * (c - s3));
         detCents.store (curNote >= 0 ? c - 100.0f * (float) curNote : 0.0f, std::memory_order_relaxed);
-        pushRec (h.centre, a > 0.0f ? c + d : c, a, c);
+        const float vibOut = (c - s3) * (1.0f - a * (1.0f - natC));
+        const float kv = 1.0f - std::exp (-(float) (dt / (0.5 * sr)));
+        vibPow += kv * (vibOut * vibOut - vibPow);
+        vibAmp = std::sqrt (2.0f * vibPow);
+        pushRec (h.centre, a > 0.0f ? c + d : c, a, c, hn, vibOut);
     }
 
     /** Interpolated record at input time t (held at either end). False when none exists. */
-    bool recAt (double t, float& outAbs, float& av, float& cHop) const
+    bool recAt (double t, float& outAbs, float& av, float& cHop, int& note, float& vibOut) const
     {
         if (recCount == 0) return false;
         const Rec* upper = nullptr;
@@ -379,11 +548,13 @@ private:
             const Rec& r = recs[(recHead - k + kRecs) % kRecs];
             if (r.centre <= t)
             {
-                if (upper == nullptr || upper->centre <= r.centre) { outAbs = r.outAbs; av = r.a; cHop = r.c; return true; }
+                if (upper == nullptr || upper->centre <= r.centre) { outAbs = r.outAbs; av = r.a; cHop = r.c; note = r.note; vibOut = r.vib; return true; }
                 const float w = (float) ((t - r.centre) / (upper->centre - r.centre));
                 outAbs = r.outAbs + w * (upper->outAbs - r.outAbs);
                 av = r.a + w * (upper->a - r.a);
                 cHop = r.c + w * (upper->c - r.c);
+                note = upper->note >= 0 ? upper->note : r.note; // the later hop's note: a voice starts with the first voiced hop, not half a hop after it
+                vibOut = r.vib + w * (upper->vib - r.vib);
                 if (r.a == 0.0f && upper->a == 0.0f) av = 0.0f;
                 return true;
             }
@@ -393,14 +564,109 @@ private:
         outAbs = oldest.outAbs;
         av = oldest.a;
         cHop = oldest.c;
+        note = oldest.note;
+        vibOut = oldest.vib;
         return true;
     }
 
+    /** Once per cycle: the lead's FIR (and one envelope analysis shared with the voices). The voices' FIRs follow staggered in
+        `designHarmony`, so the cycle's cost is spread over the hop. */
     void designThroat()
     {
         const float tract = std::exp2 (tractSm.get());
-        if (std::fabs (tract - 1.0f) < 1.0e-4f || ! core.analyseEnvelope()) { fir.design (core.envelope(), 1.0f); return; }
+        bool need = std::fabs (tract - 1.0f) >= 1.0e-4f;
+        for (const auto& v : hv)
+            if (v.run && std::fabs (std::exp2 (v.tractSm.get()) - 1.0f) >= 1.0e-4f) need = true;
+        envOk = need && core.analyseEnvelope();
+        if (std::fabs (tract - 1.0f) < 1.0e-4f || ! envOk) { fir.design (core.envelope(), 1.0f); return; }
         fir.designWarp (core.envelope(), { tract, 1.0f });
+    }
+
+    void designHarmony (int k)
+    {
+        HState& v = hv[k];
+        const float tract = std::exp2 (v.tractSm.get());
+        if (std::fabs (tract - 1.0f) < 1.0e-4f || ! envOk) { v.fir.design (core.envelope(), 1.0f); return; }
+        v.fir.designWarp (core.envelope(), { tract, 1.0f });
+    }
+
+    void updateRun()
+    {
+        for (int k = 0; k < kVoices; ++k)
+        {
+            const bool was = hv[k].run;
+            hv[k].run = p.h[k].on && p.mix > 0.0f && solo != 0 && (solo < 0 || solo == k + 1);
+            if (! prepared) continue; // prepare() -> reset() sets the state
+            if (was && ! hv[k].run) { hv[k].voice.stop(); hv[k].gainSm.snap (0.0f); hv[k].hadNote = false; hv[k].lagLine.reset(); hv[k].fir.reset(); }
+            if (! was && hv[k].run) { hv[k].snapPending = true; hv[k].fir.reset(); hv[k].lagLine.reset(); }
+        }
+    }
+
+    void applyVoiceParams()
+    {
+        for (int k = 0; k < kVoices; ++k)
+        {
+            HState& v = hv[k];
+            v.tractSm.setTarget (std::log2 (clampv (p.h[k].throat, 0.5f, 2.0f)));
+            v.lagSm.setTarget (clampv (p.vary, 0.0f, 1.0f) * v.var.lagMs * 0.001f * (float) sr);
+            const float th = (clampv (p.h[k].pan, -1.0f, 1.0f) + 1.0f) * 0.25f * kPi;
+            v.panL = std::cos (th);
+            v.panR = std::sin (th);
+        }
+    }
+
+    /** One sample of one harmony voice (mono from the stereo history), ducked by 1 - b, Throat-filtered, lagged, levelled and panned. */
+    void harmonySample (HState& v, int k, double tOut, float Pout, float b, float& outL, float& outR)
+    {
+        if (! v.voice.alive) v.voice.start (tOut);
+        float aL = 0.0f, aR = 0.0f;
+        v.voice.synthesise (core, tOut, Pout, aL, aR);
+        float tr = v.tractSm.next();
+        if (std::fabs (tr - v.tractSm.getTarget()) < 1.0e-4f) v.tractSm.snap (v.tractSm.getTarget());
+        (void) tr;
+        float lg = v.lagSm.next();
+        if (std::fabs (lg - v.lagSm.getTarget()) < 1.0e-3f) { v.lagSm.snap (v.lagSm.getTarget()); lg = v.lagSm.getTarget(); }
+        if (designPhase == (k + 1) * stagger) designHarmony (k);
+        v.fir.tick();
+        const float y = v.fir.process (0, 0.5f * (aL + aR) * (1.0f - b));
+        v.lagLine.push (y);
+        float g = v.gainSm.next();
+        if (g < 1.0e-6f && v.gainSm.getTarget() == 0.0f) { v.gainSm.snap (0.0f); g = 0.0f; }
+        const float o = g * v.lagLine.readFrac (1.0f + lg);
+        outL += o * v.panL;
+        outR += o * v.panR;
+    }
+
+    /** The note voice k sings for lead note `ln` (cached while the lead note, the held keys and the settings stay the same). */
+    int harmonyNote (HState& v, int k, int ln)
+    {
+        if (v.cacheLn == ln && v.cacheNotesVer == notesVer && v.cacheParamsVer == paramsVer) return v.cacheNote;
+        int idx = 0;
+        for (int j = 0; j < k; ++j) if (p.h[j].on) ++idx;
+        const int iv = p.h[k].interval;
+        int sorted[kMaxNotes];
+        for (int j = 0; j < numNotes; ++j) sorted[j] = notes[j];
+        std::sort (sorted, sorted + numNotes);
+        int note = -1;
+        switch (p.hSource)
+        {
+            case 0: note = diatonicShift (ln, iv, p.key, p.scale, p.customMask); break;
+            case 1:
+            {
+                int tones[8], nT = 0;
+                chordTones (p.chordRoot, p.chordQuality, sorted, numNotes, tones, nT);
+                note = voiceLead (ln, iv, tones, nT, v.prevNote);
+                break;
+            }
+            case 2: note = idx < numNotes ? sorted[idx] : -1; break;
+            default: note = ln + iv; break;
+        }
+        v.cacheLn = ln;
+        v.cacheNote = note;
+        v.cacheNotesVer = notesVer;
+        v.cacheParamsVer = paramsVer;
+        if (note >= 0) v.prevNote = note;
+        return note;
     }
 
     /** Every 32 samples: the output period from the control records at the input time being synthesised. */
@@ -408,13 +674,14 @@ private:
     {
         core.updateTargets();
         const double tOut = core.now() - (double) lookahead;
-        float outAbs = 0.0f, av = 0.0f, cHop = 0.0f;
-        const bool have = recAt (tOut, outAbs, av, cHop);
+        float outAbs = 0.0f, av = 0.0f, cHop = 0.0f, vibOut = 0.0f;
+        int ln = -1;
+        const bool have = recAt (tOut, outAbs, av, cHop, ln, vibOut);
         const float P = core.period();
+        const float cSyn = 100.0f * midiOfPeriod (P, sr);
         float ratio = 1.0f;
         if (have && av > 0.0f && core.voicedNow())
         {
-            const float cSyn = 100.0f * midiOfPeriod (P, sr);
             // absolute target against the marks' period when the hop agrees with it (exact landing), else relative to the hop's pitch
             const float from = std::fabs (cHop - cSyn) < 100.0f ? cSyn : cHop;
             ratio = clampv (std::exp2 ((outAbs - from) / 1200.0f), 1.0f / kMaxRatio, kMaxRatio);
@@ -423,11 +690,52 @@ private:
         voice.ratioIsOne = std::fabs (ratio - 1.0f) < 1.0e-6f;
         voice.setTargets (std::log2 (P / ratio), 0.0f, ! voice.alive || snapPending);
         idSm.setTarget (identity ? 1.0f : 0.0f);
+        updateHarmony (have && ln >= 0 && core.voicedNow(), ln, vibOut, cHop, cSyn, P);
         if (snapPending)
         {
             idSm.snap (idSm.getTarget());
             core.snapTargets();
             snapPending = false;
+        }
+    }
+
+    /** Every 32 samples, per voice: the note, its glide, drift, vibrato and level, and the grain spacing that gives that pitch. */
+    void updateHarmony (bool ok, int ln, float vibOut, float cHop, float cSyn, float P)
+    {
+        const float vary = clampv (p.vary, 0.0f, 1.0f);
+        const double dtMs = 32000.0 / sr;
+        for (int k = 0; k < kVoices; ++k)
+        {
+            HState& v = hv[k];
+            if (! v.run) continue;
+            const float drift = v.drift.next(), wander = v.wander.next();
+            v.vibPhase += 6.2831853f * v.var.vibRateHz * 32.0f / (float) sr;
+            if (v.vibPhase > 6.2831853f) v.vibPhase -= 6.2831853f;
+            const int note = ok ? harmonyNote (v, k, ln) : -1;
+            if (note < 0 || P <= 0.0f)
+            {
+                v.hadNote = false;
+                v.gainSm.setTarget (0.0f);
+                v.voice.ratioIsOne = false;
+                v.voice.setTargets (std::log2 (std::max (P, 1.0f)), 0.0f, ! v.voice.alive || v.snapPending);
+                if (v.snapPending) { v.gainSm.snap (0.0f); v.snapPending = false; }
+                continue;
+            }
+            const float noteT = 100.0f * (float) note;
+            if (! v.hadNote) { v.noteC = noteT; v.hadNote = true; }
+            else
+            {
+                const double tauMs = (double) std::max (p.speedMs, 0.0f) + (double) vary * (double) v.var.glideMs;
+                v.noteC = tauMs < 0.5 ? noteT : v.noteC + (noteT - v.noteC) * (1.0f - std::exp (-(float) (dtMs / tauMs)));
+            }
+            const float own = v.var.vibDepth * vibAmp * std::sin (v.vibPhase);
+            const float cents = v.noteC + vibOut + vary * (kDriftCents * drift + own - vibOut);
+            const float from = std::fabs (cHop - cSyn) < 100.0f ? cSyn : cHop;
+            const float ratio = clampv (std::exp2 ((cents - from) / 1200.0f), 1.0f / kMaxRatio, kMaxRatio);
+            v.voice.ratioIsOne = false; // free-running grains: no wait for a mark at onsets (mark-locked starts up to 2.25 periods later)
+            v.voice.setTargets (std::log2 (P / ratio), 0.0f, ! v.voice.alive || v.snapPending);
+            v.gainSm.setTarget (dbToGain (p.h[k].levelDb + vary * kWanderDb * wander));
+            if (v.snapPending) { v.gainSm.snap (v.gainSm.getTarget()); v.snapPending = false; }
         }
     }
 };
