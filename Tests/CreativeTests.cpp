@@ -4,6 +4,7 @@
 #include "../Source/DSP/Freeze.h"
 #include "../Source/DSP/SpectralFreeze.h"
 #include "../Source/DSP/SincReader.h"
+#include "../Source/DSP/Stutter.h"
 #include "EchoGolden.h"
 #include "TestSignals.h"
 #include <algorithm>
@@ -751,6 +752,307 @@ TEST_CASE ("Freeze: latency is 0, silent after release, finite at 44.1/48/96, CP
         INFO ("took " << ms << " ms");
         REQUIRE (ms < (std::getenv ("CI") ? 500.0 : 250.0));
         REQUIRE (allFinite (body));
+        REQUIRE (rms (body.l, 24000, 48000) > 0.05f);
+    }
+}
+
+// ================================================================ Stutter (v0.6 Task 14)
+namespace
+{
+struct StRun
+{
+    double bpm = 120.0, ppq0 = 0.0, sr = 48000.0;
+    bool playing = true;
+    size_t pressAt = kNone, releaseAt = kNone;
+    size_t jumpAt = kNone; double jumpPpq = 0.0, jumpBpm = 0.0;   // at this sample ppq is set to jumpPpq and bpm to jumpBpm
+};
+
+/** Runs a Stutter over `s` in 256-sample blocks with a transport that advances sample-accurately. */
+void runStutter (Stutter& st, Stereo& s, StRun cfg)
+{
+    st.prepare (cfg.sr, kBlock);
+    double ppq = cfg.ppq0, bpm = cfg.bpm;
+    for (size_t i = 0; i < s.l.size(); i += kBlock)
+    {
+        const int n = (int) std::min ((size_t) kBlock, s.l.size() - i);
+        if (i == cfg.jumpAt) { ppq = cfg.jumpPpq; bpm = cfg.jumpBpm; }
+        Transport t; t.bpm = bpm; t.ppq = ppq; t.timeInSamples = (std::int64_t) i; t.playing = cfg.playing;
+        st.setTransport (t);
+        if (i == cfg.pressAt) st.press();
+        if (i == cfg.releaseAt) st.release();
+        st.process (s.l.data() + i, s.r.data() + i, n);
+        ppq += (double) n * bpm / (60.0 * cfg.sr);
+    }
+}
+
+double maxAbsDiff (const std::vector<float>& a, size_t ia, const std::vector<float>& b, size_t ib, size_t n)
+{
+    double m = 0.0;
+    for (size_t i = 0; i < n; ++i) m = std::max (m, (double) std::fabs (a[ia + i] - b[ib + i]));
+    return m;
+}
+} // namespace
+
+TEST_CASE ("Stutter: slices start on the host grid to the sample and repeat N times")
+{
+    constexpr double sr = 48000.0;
+    Stereo in = whiteFs (60000, 0.3f, sr);
+    Stereo out = in;
+    Stutter::Params p; p.on = true; p.note = 3; p.trig = Stutter::Trigger::everyBar; p.repeats = 4; p.gate = 1.0f;
+    Stutter st; st.setParams (p);
+    StRun cfg; cfg.ppq0 = 3.9;
+    runStutter (st, out, cfg);
+    const size_t t0 = 2400, S = 6000, edge = 96 + 4;   // ppq 4.0 is 0.1 beat = 50 ms after the start; 1/16 at 120 BPM = 125 ms
+    // live until the grid point, exactly
+    REQUIRE (maxAbsDiff (out.l, 0, in.l, 0, t0) == 0.0);
+    // repeats 1..3 are copies of the slice that starts at t0
+    for (size_t k = 1; k < 4; ++k)
+    {
+        INFO ("repeat " << k);
+        REQUIRE (maxAbsDiff (out.l, t0 + k * S + edge, in.l, t0 + edge, S - 2 * edge) < 1.0e-4);
+        // one sample off the grid is not a copy
+        REQUIRE (maxAbsDiff (out.l, t0 + k * S + edge + 1, in.l, t0 + edge, S - 2 * edge) > 0.01);
+        REQUIRE (maxAbsDiff (out.l, t0 + k * S + edge - 1, in.l, t0 + edge, S - 2 * edge) > 0.01);
+    }
+    // then live again
+    REQUIRE (maxAbsDiff (out.l, t0 + 4 * S + 2 * edge, in.l, t0 + 4 * S + 2 * edge, 60000 - (t0 + 4 * S + 2 * edge)) == 0.0);
+}
+
+TEST_CASE ("Stutter: note values give the right slice length at any tempo")
+{
+    const double beats[7] = { 1.0, 0.5, 1.0 / 3.0, 0.25, 1.0 / 6.0, 0.125, 0.0625 };   // 1/4 1/8 1/8T 1/16 1/16T 1/32 1/64
+    for (double sr : { 44100.0, 48000.0, 96000.0 })
+        for (double bpm : { 90.0, 120.0, 174.0 })
+            for (int note = 0; note < 7; ++note)
+            {
+                const double want = beats[note] * 60.0 / bpm * sr;
+                INFO ("note " << note << " bpm " << bpm << " sr " << sr);
+                REQUIRE (std::fabs (Stutter::sliceSamples (note, bpm, sr) - want) <= 1.0);
+            }
+    REQUIRE (Stutter::sliceSamples (0, 30.0, 48000.0) == Approx (96000.0).margin (1.0));   // the longest slice: 1/4 at 30 BPM = 2 s
+    REQUIRE (Stutter::sliceSamples (2, 120.0, 48000.0) == Approx (8000.0).margin (1.0));    // 1/8T is 2/3 of a 1/8
+}
+
+TEST_CASE ("Stutter: edges are faded, decay and pitch glide apply")
+{
+    constexpr double sr = 48000.0;
+    const size_t S = 12000;   // 1/8 at 120 BPM
+    {
+        Stereo in = sineFs (4096 + 5 * (int) S, 440.0f, 0.3f, sr);
+        Stereo out = in;
+        Stutter::Params p; p.on = true; p.note = 1; p.repeats = 4; p.gate = 1.0f; p.decayDb = 6.0f;
+        Stutter st; st.setParams (p);
+        StRun cfg; cfg.pressAt = 4096;
+        runStutter (st, out, cfg);
+        const float natural = 0.3f * (float) (kTwoPi * 440.0 / sr);
+        INFO ("max step " << maxStep (out.l) << " natural " << natural);
+        REQUIRE (maxStep (out.l) < 1.5f * natural + 0.005f);
+        const float r0 = rms (out.l, 4096 + 2000, 4096 + 10000);
+        REQUIRE (r0 == Approx (0.3f / std::sqrt (2.0f)).epsilon (0.02));
+        for (size_t k = 1; k < 4; ++k)
+        {
+            const float rk = rms (out.l, 4096 + k * S + 2000, 4096 + k * S + 10000);
+            const double db = 20.0 * std::log10 ((double) rk / (double) r0);
+            std::printf ("decay: repeat %zu at %.2f dB (want %.1f)\n", k, db, -6.0 * (double) k);
+            REQUIRE (std::fabs (db + 6.0 * (double) k) <= 0.5);
+        }
+    }
+    {
+        Stereo in = sineFs (4096 + 5 * (int) S, 1000.0f, 0.3f, sr);
+        Stereo out = in;
+        Stutter::Params p; p.on = true; p.note = 1; p.repeats = 4; p.gate = 1.0f; p.glideSt = -12.0f;
+        Stutter st; st.setParams (p);
+        StRun cfg; cfg.pressAt = 4096;
+        runStutter (st, out, cfg);
+        const float want = 1000.0f * std::pow (2.0f, -9.0f / 12.0f);   // repeat 3 of 4: k / N of the glide
+        const float hz = zeroCrossHz (out.l, 4096 + 3 * S + 1500, 4096 + 3 * S + 6500, sr);
+        const float hz1 = zeroCrossHz (out.l, 4096 + S + 1500, 4096 + S + 6500, sr);
+        std::printf ("glide -12 st over 4 repeats: repeat 1 %.1f Hz, last repeat %.1f Hz (want %.1f)\n", (double) hz1, (double) hz, (double) want);
+        REQUIRE (hz == Approx (want).epsilon (0.01));
+        REQUIRE (hz1 == Approx (1000.0f * std::pow (2.0f, -3.0f / 12.0f)).epsilon (0.01));
+    }
+}
+
+TEST_CASE ("Stutter: Gate shortens each repeat and Reverse plays it backwards")
+{
+    constexpr double sr = 48000.0;
+    const size_t S = 6000, t0 = 4096;   // 1/16 at 120 BPM
+    {
+        Stereo in = whiteFs (4096 + 6 * (int) S, 0.3f, sr);
+        Stereo out = in;
+        Stutter::Params p; p.on = true; p.note = 3; p.repeats = 4; p.gate = 0.5f;
+        Stutter st; st.setParams (p);
+        StRun cfg; cfg.pressAt = t0;
+        runStutter (st, out, cfg);
+        for (size_t k = 0; k < 4; ++k)
+        {
+            const size_t a = t0 + k * S + 3000 + 96 + 2, b = t0 + (k + 1) * S - 2;
+            const float pk = peak (std::vector<float> (out.l.begin() + (long) a, out.l.begin() + (long) b));
+            INFO ("repeat " << k << " tail peak " << pk);
+            REQUIRE (pk < 3.0e-5f);   // -80 dB re 0.3
+            REQUIRE (rms (out.l, t0 + k * S + 200, t0 + k * S + 2800) > 0.1f);   // the first half sounds
+        }
+    }
+    {
+        // a chirp, so the reversed slice is not like the forward one
+        Stereo in (4096 + 6 * (int) S);
+        for (size_t i = 0; i < in.l.size(); ++i)
+        {
+            const double u = std::max (0.0, (double) i - (double) t0) / sr;
+            in.l[i] = in.r[i] = 0.3f * (float) std::sin (kTwoPi * (300.0 * u + 0.5 * 12000.0 * u * u));
+        }
+        Stereo out = in;
+        Stutter::Params p; p.on = true; p.note = 3; p.repeats = 3; p.gate = 1.0f; p.reverse = true;
+        Stutter st; st.setParams (p);
+        StRun cfg; cfg.pressAt = t0;
+        runStutter (st, out, cfg);
+        double sxy = 0.0, sxx = 0.0, syy = 0.0, fxy = 0.0, fyy = 0.0;
+        for (size_t k = 150; k < S - 150; ++k)
+        {
+            const double y = out.l[t0 + S + k], x = in.l[t0 + S - 1 - k], f = in.l[t0 + k];
+            sxy += x * y; sxx += x * x; syy += y * y; fxy += f * y; fyy += f * f;
+        }
+        const double cr = sxy / std::sqrt (sxx * syy), cf = fxy / std::sqrt (fyy * syy);
+        std::printf ("reverse: correlation with the reversed slice %.4f, with the forward slice %.4f\n", cr, cf);
+        REQUIRE (cr > 0.9);
+        REQUIRE (std::fabs (cf) < 0.5);
+    }
+}
+
+TEST_CASE ("Stutter: Hold works with the transport stopped, bar triggers wait for play")
+{
+    constexpr double sr = 48000.0;
+    const size_t t0 = 5120, S = 6000, edge = 100;
+    {
+        Stereo in = whiteFs (30000, 0.3f, sr);
+        Stereo out = in;
+        Stutter::Params p; p.on = true; p.note = 3; p.repeats = 3; p.gate = 1.0f; p.trig = Stutter::Trigger::hold;
+        Stutter st; st.setParams (p);
+        StRun cfg; cfg.playing = false; cfg.pressAt = t0;
+        runStutter (st, out, cfg);
+        REQUIRE (maxAbsDiff (out.l, 0, in.l, 0, t0) == 0.0);
+        for (size_t k = 1; k < 3; ++k)
+        {
+            INFO ("repeat " << k);
+            REQUIRE (maxAbsDiff (out.l, t0 + k * S + edge, in.l, t0 + edge, S - 2 * edge) < 1.0e-4);
+            REQUIRE (maxAbsDiff (out.l, t0 + k * S + edge + 1, in.l, t0 + edge, S - 2 * edge) > 0.01);
+        }
+    }
+    {
+        Stereo in = whiteFs (200000, 0.3f, sr);
+        Stereo out = in;
+        Stutter::Params p; p.on = true; p.note = 3; p.repeats = 4; p.trig = Stutter::Trigger::everyBar;
+        Stutter st; st.setParams (p);
+        StRun cfg; cfg.playing = false; cfg.ppq0 = 3.9;
+        runStutter (st, out, cfg);
+        REQUIRE (out.l == in.l);
+        REQUIRE (out.r == in.r);
+        REQUIRE (st.repeatIndex() == -1);
+    }
+    {
+        // the same transport playing does trigger
+        Stereo in = whiteFs (20000, 0.3f, sr);
+        Stereo out = in;
+        Stutter::Params p; p.on = true; p.note = 3; p.repeats = 4; p.trig = Stutter::Trigger::everyBar;
+        Stutter st; st.setParams (p);
+        StRun cfg; cfg.playing = true; cfg.ppq0 = 3.9;
+        runStutter (st, out, cfg);
+        REQUIRE (out.l != in.l);
+    }
+}
+
+TEST_CASE ("Stutter: a loop jump or tempo change mid-stutter does not click or read outside the slice")
+{
+    constexpr double sr = 48000.0;
+    Stereo in = sineFs (120000, 700.0f, 0.3f, sr);
+    Stereo out = in;
+    Stutter::Params p; p.on = true; p.note = 3; p.repeats = 4; p.gate = 1.0f; p.trig = Stutter::Trigger::everyBar; p.glideSt = 5.0f;
+    Stutter st; st.setParams (p);
+    StRun cfg; cfg.ppq0 = 3.5;
+    cfg.jumpAt = 20224;                         // inside repeat 2 (the slice starts at sample 12000, 6000 long)
+    // ppq at the jump would be 3.5 + 20224 * 2 / 48000 = 4.34...; jump back 4 beats and go to 140 BPM
+    const double ppqAtJump = 3.5 + 20224.0 * 120.0 / (60.0 * sr);
+    cfg.jumpPpq = ppqAtJump - 4.0; cfg.jumpBpm = 140.0;
+    runStutter (st, out, cfg);
+    const float natural = 0.3f * (float) (kTwoPi * 700.0 / sr);
+    INFO ("max step " << maxStep (out.l) << " natural " << natural);
+    REQUIRE (maxStep (out.l) < 1.5f * natural + 0.005f);
+    REQUIRE (st.outOfSliceReads() == 0);
+    // the next slice starts on the new grid: ppq 4.0 after the jump, 140 BPM, a slice of 1/16 at 140 BPM
+    const double bps = 140.0 / (60.0 * sr);
+    const size_t t1 = (size_t) (cfg.jumpAt + (size_t) std::ceil ((4.0 - cfg.jumpPpq) / bps - 1.0e-6));
+    const size_t S2 = (size_t) std::llround (0.25 * 60.0 / 140.0 * sr), edge = 100;
+    REQUIRE (t1 + 2 * S2 < 120000);
+    REQUIRE (maxAbsDiff (out.l, t1 + edge, in.l, t1 + edge, S2 - 2 * edge) < 1.0e-4);   // repeat 0 of the new slice is live and starts at t1
+    REQUIRE (maxAbsDiff (out.l, t1 - 50, in.l, t1 - 50, 50) == 0.0);                     // live right up to t1
+    // the slice length is the new one: repeat 0 ends (a window edge) at t1 + S2, repeat 1 starts there
+    float edgeLevel = 1.0f;
+    for (size_t i = t1 + S2 - 1; i <= t1 + S2 + 1; ++i) edgeLevel = std::min (edgeLevel, std::fabs (out.l[i]));
+    REQUIRE (edgeLevel < 0.02f);
+}
+
+namespace
+{
+Stereo runFzSt (Freeze::Params p, Stereo in, double sr, size_t pressAt, size_t releaseAt = kNone, size_t holdAt = kNone)
+{
+    Freeze fz;
+    fz.setParams (p);
+    fz.prepare (sr, kBlock);
+    const double bps = p.stutter.on ? 120.0 / (60.0 * sr) : 0.0;
+    run (fz, in, [&] (size_t i)
+    {
+        Transport t; t.bpm = 120.0; t.ppq = (double) i * bps; t.timeInSamples = (std::int64_t) i; t.playing = true;
+        fz.setTransport (t);
+        if (i == holdAt) { p.hold = true; fz.setParams (p); }
+        if (i == pressAt) fz.stutterPress();
+        if (i == releaseAt) { fz.stutterRelease(); p.hold = false; fz.setParams (p); }
+    });
+    return in;
+}
+} // namespace
+
+TEST_CASE ("Freeze with stutter: latency 0, silent after release, finite at 44.1/48/96, worst setting under 250 ms per second")
+{
+    for (double sr : { 44100.0, 48000.0, 96000.0 })
+    {
+        Freeze::Params p = fzParams (50.0f, 200.0f, 1.0f, 0.5f);
+        p.mix = 1.0f;
+        p.stutter.on = true; p.stutter.note = 3; p.stutter.repeats = 16; p.stutter.gate = 0.9f; p.stutter.trig = Stutter::Trigger::hold;
+        const size_t c0 = (size_t) (sr) / 256 * 256, c1 = c0 + (size_t) (sr) / 256 * 256;   // released 1 s after the press
+        Stereo in = whiteFs ((int) (6.0 * sr), 0.3f, sr);
+        for (size_t i = c0 + (size_t) (0.3 * sr); i < in.l.size(); ++i) in.l[i] = in.r[i] = 0.0f;   // the input stops soon after the press
+        Freeze fz; fz.setParams (p); fz.prepare (sr, kBlock);
+        REQUIRE (fz.latency() == 0);
+        Stereo out = runFzSt (p, in, sr, c0, c1);
+        INFO ("sr " << sr);
+        REQUIRE (allFinite (out));
+        // the repeats keep sounding with the input gone (slice 125 ms, 16 repeats = 2 s)
+        REQUIRE (rms (out.l, c0 + (size_t) (0.5 * sr), c0 + (size_t) (0.9 * sr)) > 0.05f);
+        float tail = 0.0f;
+        for (size_t i = c1 + (size_t) (0.4 * sr); i < out.l.size(); ++i) tail = std::max (tail, std::max (std::fabs (out.l[i]), std::fabs (out.r[i])));
+        REQUIRE (tail < 1.0e-6f);
+    }
+    {
+        // CPU: 1 s of 48 kHz stereo, hold + stutter 1/64 (32 repeats fill the second), glide -24, Drift 100 %
+        constexpr double sr = 48000.0;
+        Stereo in = pinkFs (48000 + 72000, 0.3f);
+        Freeze::Params p = fzParams (50.0f, 200.0f, 1.0f, 1.0f); p.captureMs = 2000.0f;
+        p.stutter.on = true; p.stutter.note = 6; p.stutter.repeats = 32; p.stutter.glideSt = -24.0f; p.stutter.gate = 0.9f;
+        Freeze fz; fz.setParams (p); fz.prepare (sr, kBlock);
+        Transport tp; tp.bpm = 120.0; tp.playing = true; fz.setTransport (tp);
+        Stereo head (72000), body (48000);
+        std::copy (in.l.begin(), in.l.begin() + 72000, head.l.begin()); std::copy (in.r.begin(), in.r.begin() + 72000, head.r.begin());
+        std::copy (in.l.begin() + 72000, in.l.end(), body.l.begin()); std::copy (in.r.begin() + 72000, in.r.end(), body.r.begin());
+        run (fz, head);
+        p.hold = true; fz.setParams (p); fz.stutterPress();
+        const auto t0 = std::chrono::steady_clock::now();
+        run (fz, body);
+        const double ms = std::chrono::duration<double, std::milli> (std::chrono::steady_clock::now() - t0).count();
+        std::printf ("Freeze hold + stutter 1/64 x32, glide -24, Drift 100 %%: %.1f ms per second\n", ms);
+        INFO ("took " << ms << " ms");
+        REQUIRE (ms < (std::getenv ("CI") ? 500.0 : 250.0));
+        REQUIRE (allFinite (body));
+        REQUIRE (fz.stutter().outOfSliceReads() == 0);
         REQUIRE (rms (body.l, 24000, 48000) > 0.05f);
     }
 }
