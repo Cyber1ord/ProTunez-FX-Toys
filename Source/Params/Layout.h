@@ -21,6 +21,7 @@ inline Layout createLayout()
     addPlateParams (L);
     addMorphParams (L);
     addTuneParams (L); // after Morph: appended, no host index moves
+    addEchoEngineParams (L); // the v0.6 echo_x_ IDs: after Tune, so no host index moves
     return L;
 }
 } // namespace ptfx::params

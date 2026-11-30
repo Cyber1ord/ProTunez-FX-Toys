@@ -45,7 +45,7 @@ int main (int argc, char** argv)
                     for (auto* ch : c.getChildren())
                     {
                         if (auto* b = dynamic_cast<juce::TextButton*> (ch))
-                            if (b->getButtonText() == "STYLE EDIT" || b->getButtonText() == "RHYTHM EDITOR" || b->getButtonText() == "EQ")
+                            if (b->getButtonText() == "STYLE EDIT" || b->getButtonText() == "RHYTHM EDITOR" || b->getButtonText() == "EQ" || b->getButtonText() == "ENGINE")
                             {
                                 if (b->onClick) b->onClick();
                                 shoot ("-tweak-" + b->getButtonText().removeCharacters (" ").toLowerCase());
@@ -105,6 +105,28 @@ int main (int argc, char** argv)
         juce::FileOutputStream os2 (out.getChildFile ("9-tune-draw.png"));
         os2.setPosition (0); os2.truncate();
         juce::PNGImageFormat().writeImageToStream (img2, os2);
+    }
+    // Echo with a non-Style engine (Pitch, +7 st, Loop): the Style chooser dims, the ENGINE LED shows the minimum time, and the ENGINE tab opens (Task 12)
+    {
+        auto setp = [&] (const char* id, float v) { auto* q = proc.apvts.getParameter (id); q->setValueNotifyingHost (q->convertTo0to1 (v)); };
+        setp ("effect", (float) (int) ptfx::EffectId::echo);
+        setp ("echo_x_engine", 3.0f); setp ("echo_x_pitch", 7.0f);
+        for (int tweak = 0; tweak < 2; ++tweak)
+        {
+            std::unique_ptr<juce::AudioProcessorEditor> ed (proc.createEditor());
+            ed->setSize (1000, 600);
+            std::function<void (juce::Component&)> go = [&] (juce::Component& c)
+            {
+                if (auto* v = dynamic_cast<ptfx::ui::EffectView*> (&c)) if (tweak) v->setTweakOpen (true);
+                if (auto* b = dynamic_cast<juce::TextButton*> (&c)) if (tweak && b->getButtonText() == "ENGINE" && b->onClick) b->onClick();
+                for (auto* ch : c.getChildren()) go (*ch);
+            };
+            go (*ed);
+            auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 2.0f);
+            juce::FileOutputStream os (out.getChildFile (tweak ? "2-echo-engine-tweak.png" : "2-echo-engine.png"));
+            os.setPosition (0); os.truncate();
+            juce::PNGImageFormat().writeImageToStream (img, os);
+        }
     }
     return 0;
 }

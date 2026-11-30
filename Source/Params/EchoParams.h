@@ -74,6 +74,18 @@ inline void addEchoParams (Layout& L)
     addBool (L, "echo_s_wobsync", "Echo Wobble Sync", st.wobSync);
 }
 
+/** v0.6 echo engines (echo_x_*). Added after every other effect's parameters in createLayout so no v0.5 host index moves. */
+inline void addEchoEngineParams (Layout& L)
+{
+    addChoice (L, "echo_x_engine", "Echo Engine", { "Style", "Clear Tape", "Clear Analog", "Pitch", "Voice Pitch", "Reverse", "Ghost", "Ratio" }, 0);
+    addFloat (L, "echo_x_pitch", "Echo Engine Pitch", range (-24.0f, 24.0f, 0.0f, 0.01f), 12.0f, "st");
+    addFloat (L, "echo_x_fine", "Echo Engine Fine", range (-50.0f, 50.0f, 0.0f, 1.0f), 0.0f, "cents");
+    addChoice (L, "echo_x_ploc", "Echo Pitch Placement", { "Loop", "Output" }, 0);
+    addFloat (L, "echo_x_shift", "Echo Ghost Shift", range (-500.0f, 500.0f, 0.0f, 1.0f), 0.0f, "Hz");
+    addChoice (L, "echo_x_ratio", "Echo Ratio", { "1:2", "2:3", "3:4", "4:5", "Golden", "1:1 (even)" }, 1);
+    addFloat (L, "echo_x_window", "Echo Engine Window", range (20.0f, 250.0f, 80.0f, 1.0f), 80.0f, "ms");
+}
+
 inline Echo::Params readEcho (const APVTS& s)
 {
     Echo::Params e;
@@ -109,6 +121,13 @@ inline Echo::Params readEcho (const APVTS& s)
     e.duck = get (s, "echo_duck") * 0.01f;
     e.freeze = getb (s, "echo_freeze");
     e.styleIndex = geti (s, "echo_style");
+    e.engine = geti (s, "echo_x_engine");
+    e.enginePitch = get (s, "echo_x_pitch");
+    e.engineFine = get (s, "echo_x_fine");
+    e.pitchLoop = geti (s, "echo_x_ploc") == 0;
+    e.ghostShift = get (s, "echo_x_shift");
+    e.ratioIndex = geti (s, "echo_x_ratio");
+    e.engineWindowMs = get (s, "echo_x_window");
     auto& st = e.style;
     st.bandLowHz = get (s, "echo_s_bandlo");
     st.bandHighHz = get (s, "echo_s_bandhi");

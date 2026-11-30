@@ -1,6 +1,7 @@
 // Echo screen (like EchoBoy): front panel, plus Tweak tabs for the mode, Style Edit and the Rhythm editor.
 #include "../Params/EchoParams.h"
 #include "EffectView.h"
+#include "../DSP/Morph.h"
 
 namespace ptfx::ui
 {
@@ -230,7 +231,7 @@ public:
         hc.setValueFormatter ([] (float v) { return v >= 19999.0f ? juce::String ("OFF") : formatValue (v, "Hz"); });
         addAndMakeVisible (display);
         display.setBounds (118, 272, 120, 60);
-        toggle ("echo_prime", "PRIME #", 118, 338, 120);
+        styleOnly.push_back (&toggle ("echo_prime", "PRIME #", 118, 338, 120));
         knob ("echo_duck", "Duck", 70, 440, 50);
         toggle ("echo_freeze", "FREEZE", 130, 428, 90);
 
@@ -241,10 +242,14 @@ public:
         addAndMakeVisible (bpmLed);
         bpmLed.setBounds (452, 110, 120, 30);
         toggle ("echo_usehost", "HOST", 582, 112, 70);
-        knob ("echo_groove", "Groove", 450, 186, 48).setValueFormatter ([] (float v) { return std::abs (v) < 0.5f ? juce::String ("Straight") : (v < 0 ? "Shuffle " : "Swing ") + juce::String ((int) std::abs (v)); });
-        knob ("echo_feel", "Feel", 600, 186, 48).setValueFormatter ([] (float v) { return std::abs (v) < 0.5f ? juce::String ("On beat") : (v < 0 ? "Drag " : "Rush ") + juce::String ((int) std::abs (v)); });
-        segments ("echo_mode", { "SINGLE", "DUAL", "PING-PONG", "RHYTHM" }, 400, 244, 124, true);
-        knob ("echo_repeats", "Repeats", 610, 300, 48).setValueFormatter ([] (float v) { return juce::String ((int) std::lround (v)); });
+        auto& grooveKnob = knob ("echo_groove", "Groove", 450, 186, 48);
+        grooveKnob.setValueFormatter ([] (float v) { return std::abs (v) < 0.5f ? juce::String ("Straight") : (v < 0 ? "Shuffle " : "Swing ") + juce::String ((int) std::abs (v)); });
+        auto& feelKnob = knob ("echo_feel", "Feel", 600, 186, 48);
+        feelKnob.setValueFormatter ([] (float v) { return std::abs (v) < 0.5f ? juce::String ("On beat") : (v < 0 ? "Drag " : "Rush ") + juce::String ((int) std::abs (v)); });
+        auto& modeSeg = segments ("echo_mode", { "SINGLE", "DUAL", "PING-PONG", "RHYTHM" }, 400, 244, 124, true);
+        auto& repeatsKnob = knob ("echo_repeats", "Repeats", 610, 300, 48);
+        repeatsKnob.setValueFormatter ([] (float v) { return juce::String ((int) std::lround (v)); });
+        styleOnly.insert (styleOnly.end(), { &grooveKnob, &feelKnob, &modeSeg, &repeatsKnob, &display });
 
         // Right: levels, saturation and style.
         addAndMakeVisible (meters);
@@ -257,11 +262,16 @@ public:
         styleBox.setColour (juce::ComboBox::backgroundColourId, col::led);
         styleBox.onChange = [this] { proc.checkpoint(); params::applyEchoStyle (state, styleBox.getSelectedId() - 1); };
         addAndMakeVisible (styleBox);
+        styleBox.setTextWhenNothingSelected ("(engine)");
         styleBox.setBounds (716, 306, 150, 26);
         editBtn.onClick = [this] { showTab (1); setTweakOpen (true); tweakBtn->setToggleState (true, juce::dontSendNotification); };
         addAndMakeVisible (editBtn);
         editBtn.setBounds (874, 306, 64, 26);
         tweakBtn = &tweakButton (874, 344, 64);
+        // Engine: Style is the v0.5 echo; the other seven engines replace the style's machine and keep the shared controls.
+        choice ("echo_x_engine", 716, 372, 150, 26);
+        addAndMakeVisible (engineLed);
+        engineLed.setBounds (716, 408, 222, 30);
 
         buildTweak();
         tweakHeight = 300;
@@ -280,8 +290,9 @@ public:
     void paintOverlay (juce::Graphics& g) override
     {
         groupBox (g, { 380, 86, 300, 300 }, "TEMPO, GROOVE & MODE");
-        groupBox (g, { 700, 86, 252, 300 });
+        groupBox (g, { 700, 86, 252, 360 });
         caption (g, "STYLE", 716, 290);
+        caption (g, "ENGINE", 716, 356);
     }
 
 private:
@@ -290,14 +301,20 @@ private:
     Led bpmLed;
     juce::TextButton tap { "TAP" }, editBtn { "EDIT" };
     juce::ComboBox styleBox;
+    Led engineLed { [this] { return engineText(); }, accent (EffectId::echo), 12.0f };
+    std::vector<juce::Component*> styleOnly;   // Mode, Groove, Feel, Repeats, Prime and the picture apply to the Style engine only
     Knob* timeMsKnob = nullptr;
     Knob* timeNoteKnob = nullptr;
     juce::TextButton* tweakBtn = nullptr;
     std::vector<double> taps;
 
     // Tweak tabs
-    juce::TextButton tabMode { "MODE" }, tabStyle { "STYLE EDIT" }, tabRhythm { "RHYTHM EDITOR" };
-    juce::Component modePage, stylePage, rhythmPage;
+    juce::TextButton tabMode { "MODE" }, tabStyle { "STYLE EDIT" }, tabRhythm { "RHYTHM EDITOR" }, tabEngine { "ENGINE" };
+    juce::Component modePage, stylePage, rhythmPage, enginePage;
+    Knob *kPitch = nullptr, *kFine = nullptr, *kShift = nullptr, *kWindow = nullptr;
+    Segments* sPloc = nullptr;
+    Choice* cRatio = nullptr;
+    juce::Label engineHelp;
     juce::Component modeSingle, modeDual, modePing, modeRhythm;
     std::unique_ptr<RhythmEditor> rhythmEditor;
     juce::TextButton useGenerated { "USE REPEATS + GRID" }, savePat { "SAVE PATTERN" }, loadPat { "LOAD PATTERN" };
@@ -306,15 +323,15 @@ private:
     void buildTweak()
     {
         const auto c = accent (EffectId::echo);
-        juce::TextButton* tabs[3] = { &tabMode, &tabStyle, &tabRhythm };
-        for (int i = 0; i < 3; ++i)
+        juce::TextButton* tabs[4] = { &tabMode, &tabStyle, &tabRhythm, &tabEngine };
+        for (int i = 0; i < 4; ++i)
         {
             tabs[i]->setColour (juce::TextButton::buttonOnColourId, c);
             tabs[i]->onClick = [this, i] { showTab (i); };
             tweak.addAndMakeVisible (tabs[i]);
             tabs[i]->setBounds (260 + i * 130, 4, 124, 24);
         }
-        for (auto* page : { &modePage, &stylePage, &rhythmPage })
+        for (auto* page : { &modePage, &stylePage, &rhythmPage, &enginePage })
         {
             tweak.addChildComponent (page);
             page->setBounds (0, 34, kFaceW, tweakHeightFor());
@@ -393,6 +410,23 @@ private:
         rhythmHelp->setBounds (20, 196, 930, 36);
         rhythmPage.addAndMakeVisible (*rhythmHelp);
 
+        // ENGINE page: only the controls of the selected engine are enabled (see syncFromParams).
+        kPitch = &knob ("echo_x_pitch", "Pitch", 110, 70, 56, &enginePage);
+        kFine = &knob ("echo_x_fine", "Fine", 260, 70, 56, &enginePage);
+        addCaption (enginePage, "PITCH PLACEMENT", 380, 28);
+        sPloc = &segments ("echo_x_ploc", { "LOOP", "OUTPUT" }, 380, 46, 90, false, &enginePage);
+        kShift = &knob ("echo_x_shift", "Ghost Shift", 650, 70, 56, &enginePage);
+        addCaption (enginePage, "RATIO", 740, 28);
+        cRatio = &choice ("echo_x_ratio", 740, 46, 110, 24, &enginePage);
+        kWindow = &knob ("echo_x_window", "Window", 900, 70, 56, &enginePage);
+        engineHelp.setText (u8 ("Pitch: Pitch, Fine, Placement, Window  ·  Voice Pitch: Pitch (±12 st), Fine  ·  Reverse: Window  ·  Ghost: Shift  ·  Ratio: Ratio.\n"
+                                "Mode, Groove, Feel, Repeats and Prime # (front panel) apply to the Style engine only. Style Edit EQ, diffusion and wobble apply to every engine's output."),
+                            juce::dontSendNotification);
+        engineHelp.setFont (font (11.0f));
+        engineHelp.setColour (juce::Label::textColourId, col::dim);
+        engineHelp.setBounds (20, 150, 930, 50);
+        enginePage.addAndMakeVisible (engineHelp);
+
         showTab (0);
     }
 
@@ -411,9 +445,9 @@ private:
 
     void showTab (int i)
     {
-        juce::TextButton* tabs[3] = { &tabMode, &tabStyle, &tabRhythm };
-        juce::Component* pages[3] = { &modePage, &stylePage, &rhythmPage };
-        for (int k = 0; k < 3; ++k)
+        juce::TextButton* tabs[4] = { &tabMode, &tabStyle, &tabRhythm, &tabEngine };
+        juce::Component* pages[4] = { &modePage, &stylePage, &rhythmPage, &enginePage };
+        for (int k = 0; k < 4; ++k)
         {
             tabs[k]->setToggleState (k == i, juce::dontSendNotification);
             pages[k]->setVisible (k == i);
@@ -430,8 +464,31 @@ private:
         modeDual.setVisible (mode == Echo::dual);
         modePing.setVisible (mode == Echo::pingPong);
         modeRhythm.setVisible (mode == Echo::rhythm);
-        const int style = params::geti (state, "echo_style") + 1;
+        const int engine = params::geti (state, "echo_x_engine");
+        const bool isStyle = engine == 0;
+        const int style = isStyle ? params::geti (state, "echo_style") + 1 : 0; // 0 = the "(engine)" text
         if (styleBox.getSelectedId() != style) styleBox.setSelectedId (style, juce::dontSendNotification);
+        styleBox.setAlpha (isStyle ? 1.0f : 0.45f);
+        for (auto* c : styleOnly) { c->setEnabled (isStyle); c->setAlpha (isStyle ? 1.0f : 0.35f); }
+        auto use = [] (juce::Component* c, bool on) { c->setEnabled (on); c->setAlpha (on ? 1.0f : 0.35f); };
+        use (kPitch, engine == EchoEngines::pitch || engine == EchoEngines::voicePitch);
+        use (kFine, engine == EchoEngines::pitch || engine == EchoEngines::voicePitch);
+        use (sPloc, engine == EchoEngines::pitch);
+        use (kWindow, engine == EchoEngines::pitch || engine == EchoEngines::reverse);
+        use (kShift, engine == EchoEngines::ghostEngine);
+        use (cRatio, engine == EchoEngines::ratio);
+    }
+
+    /** Engine name and the shortest echo time it can give (Ruling 12: in-loop delays come out of the echo time). */
+    juce::String engineText() const
+    {
+        const int e = params::geti (state, "echo_x_engine");
+        if (e == EchoEngines::style) return "Style engine";
+        const double sr = std::max (8000.0, proc.getSampleRate());
+        double minMs = 1000.0 * (double) (SincReader::minDelay() + 2) / sr;
+        if (e == EchoEngines::pitch) minMs = 0.5 * (double) params::get (state, "echo_x_window") + 2.0 + 1.0; // window/2 + sinc reach (about 2 ms) + 1 ms
+        else if (e == EchoEngines::voicePitch) minMs = 1000.0 * (double) Morph::latencyFor (sr) / sr + 1.0;
+        return juce::String (EchoEngines::engineName (e)) + " | min " + juce::String (minMs, minMs < 10.0 ? 1 : 0) + " ms";
     }
 
     void timerCallback() override { syncFromParams(); }

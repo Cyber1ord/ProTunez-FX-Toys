@@ -49,6 +49,13 @@ const std::vector<FactoryPreset> echo = {
     echoPreset ("Music", "Swing Guitar", "Bucket Analog", { { "echo_mode", 2 }, { "echo_timemode", 1 }, { "echo_note", 3 }, { "echo_fb", 40 }, { "echo_groove", 60 }, { "echo_mix", 30 } }),
     echoPreset ("Creative", "Rhythm Cascade", "Digital Chorus", { { "echo_mode", 3 }, { "echo_rbeats", 2 }, { "echo_grid", 3 }, { "echo_repeats", 7 }, { "echo_shape", 2 }, { "echo_pan", 2 }, { "echo_fb", 30 }, { "echo_mix", 35 } }),
     echoPreset ("Creative", "Runaway Dub", "Space Tape", { { "echo_timemode", 2 }, { "echo_note", 3 }, { "echo_fb", 105 }, { "echo_sat", 60 }, { "echo_mix", 40 } }),
+    // v0.6 echo engines (echo_x_engine: 1 Clear Tape, 2 Clear Analog, 3 Pitch, 4 Voice Pitch, 5 Reverse, 6 Ghost, 7 Ratio). Appended: the ten above stay first.
+    echoPreset ("Music", "Clear Tape Slap", "Clean Digital", { { "echo_x_engine", 1 }, { "echo_timemode", 0 }, { "echo_time", 95 }, { "echo_fb", 15 }, { "echo_sat", 15 }, { "echo_mix", 28 }, { "echo_lowcut", 150 } }),
+    echoPreset ("Creative", "Shimmer Octave", "Clean Digital", { { "echo_x_engine", 3 }, { "echo_x_pitch", 12 }, { "echo_x_window", 100 }, { "echo_timemode", 1 }, { "echo_note", 4 }, { "echo_fb", 55 }, { "echo_sat", 0 }, { "echo_mix", 30 } }),
+    echoPreset ("Church Vocal", "Vocal Fifth Echo", "Clean Digital", { { "echo_x_engine", 4 }, { "echo_x_pitch", 7 }, { "echo_timemode", 1 }, { "echo_note", 4 }, { "echo_fb", 30 }, { "echo_sat", 0 }, { "echo_mix", 22 }, { "echo_duck", 40 } }),
+    echoPreset ("Creative", "Reverse Swell", "Clean Digital", { { "echo_x_engine", 5 }, { "echo_x_window", 120 }, { "echo_timemode", 0 }, { "echo_time", 600 }, { "echo_fb", 40 }, { "echo_sat", 0 }, { "echo_mix", 35 } }),
+    echoPreset ("Choir", "Ghost Trail", "Clean Digital", { { "echo_x_engine", 6 }, { "echo_x_shift", 40 }, { "echo_timemode", 1 }, { "echo_note", 4 }, { "echo_fb", 60 }, { "echo_sat", 0 }, { "echo_mix", 25 } }),
+    echoPreset ("Music", "Golden Taps", "Clean Digital", { { "echo_x_engine", 7 }, { "echo_x_ratio", 4 }, { "echo_timemode", 0 }, { "echo_time", 300 }, { "echo_fb", 40 }, { "echo_sat", 0 }, { "echo_mix", 30 } }),
 };
 
 // plate_model: 0 Large Steel, 1 Compact Gold Foil, 2 Studio A, 3 Studio B, 4 Studio C · plate_preamp: 0 Tube, 1 Solid, 2 Clean

@@ -582,12 +582,15 @@ TEST_CASE ("Parameters: every v0.5 ID keeps its range, default and choice list")
     }
     REQUIRE (checked == 98);
     // Task 7 appends the 47 tune_ IDs after Voice Morph; nothing else crept in and the 98 keep their host positions.
-    REQUIRE (pr.p.getParameters().size() == checked + 47);
+    // Task 12 appends the 7 echo_x_ IDs after the tune_ ones (a separate function in the Layout, so no host index moves).
+    REQUIRE (pr.p.getParameters().size() == checked + 47 + 7);
     int pos = 0;
     for (auto& g : golden::kParams)
         REQUIRE (juce::String (g.id) == dynamic_cast<juce::RangedAudioParameter*> (pr.p.getParameters()[pos++])->getParameterID());
     for (int i = checked; i < checked + 47; ++i)
         REQUIRE (dynamic_cast<juce::RangedAudioParameter*> (pr.p.getParameters()[i])->getParameterID().startsWith ("tune_"));
+    for (int i = checked + 47; i < checked + 47 + 7; ++i)
+        REQUIRE (dynamic_cast<juce::RangedAudioParameter*> (pr.p.getParameters()[i])->getParameterID().startsWith ("echo_x_"));
 }
 
 #if JUCE_LINUX
@@ -608,7 +611,8 @@ TEST_CASE ("Presets: every v0.5 factory preset sounds as it did")
         ++count[g.effect];
     }
     for (auto e : { EffectId::heat, EffectId::echo, EffectId::plate, EffectId::morph })
-        REQUIRE ((int) factoryPresets (e).size() == count[(int) e]); // none added or removed
+        // none removed; Task 12 appends six new Echo presets after the ten v0.5 ones (new presets only)
+        REQUIRE ((int) factoryPresets (e).size() == count[(int) e] + (e == EffectId::echo ? 6 : 0));
 }
 #endif
 
@@ -1541,4 +1545,116 @@ TEST_CASE ("Tune draw: the curve buffer is capped at 2^18 points and swapping it
     INFO ("mean " << mean << " cents re A#3");
     REQUIRE (std::fabs (mean) < 10.0);
     pr.p.setPlayHead (nullptr);
+}
+
+// ---------------------------------------------------------------- v0.6 Task 12: Echo engines in the plug-in
+namespace
+{
+/** Index of the largest |sample| of channel 0 in [from, to). */
+int peakIndexIn (const juce::AudioBuffer<float>& b, int from, int to)
+{
+    int best = from; float bv = 0.0f;
+    for (int i = from; i < to && i < b.getNumSamples(); ++i)
+        if (std::fabs (b.getSample (0, i)) > bv) { bv = std::fabs (b.getSample (0, i)); best = i; }
+    return best;
+}
+float peakIn (const juce::AudioBuffer<float>& b, int from, int to)
+{
+    float bv = 0.0f;
+    for (int i = from; i < to && i < b.getNumSamples(); ++i) bv = std::max (bv, std::fabs (b.getSample (0, i)));
+    return bv;
+}
+} // namespace
+
+TEST_CASE ("Echo engine parameters reach the engine and default to Style")
+{
+    Proc pr;
+    for (const char* id : { "echo_x_engine", "echo_x_pitch", "echo_x_fine", "echo_x_ploc", "echo_x_shift", "echo_x_ratio", "echo_x_window" })
+        REQUIRE (pr.p.apvts.getParameter (id) != nullptr);
+    auto d = ptfx::params::readEcho (pr.p.apvts);
+    REQUIRE (d.engine == 0);                       // Style = the v0.5 Echo
+    REQUIRE (d.enginePitch == Approx (12.0f));
+    REQUIRE (d.engineFine == Approx (0.0f));
+    REQUIRE (d.pitchLoop);                         // Loop
+    REQUIRE (d.ghostShift == Approx (0.0f));
+    REQUIRE (d.ratioIndex == 1);                   // 2:3
+    REQUIRE (d.engineWindowMs == Approx (80.0f));
+    auto* c = dynamic_cast<juce::AudioParameterChoice*> (pr.p.apvts.getParameter ("echo_x_engine"));
+    REQUIRE (c != nullptr);
+    REQUIRE (c->choices.joinIntoString ("|") == "Style|Clear Tape|Clear Analog|Pitch|Voice Pitch|Reverse|Ghost|Ratio");
+    auto* r = dynamic_cast<juce::AudioParameterChoice*> (pr.p.apvts.getParameter ("echo_x_ratio"));
+    REQUIRE (r->choices.joinIntoString ("|") == "1:2|2:3|3:4|4:5|Golden|1:1 (even)");
+    pr.set ("echo_x_engine", 3.0f); pr.set ("echo_x_pitch", -7.5f); pr.set ("echo_x_fine", 23.0f); pr.set ("echo_x_ploc", 1.0f);
+    pr.set ("echo_x_shift", -120.0f); pr.set ("echo_x_ratio", 4.0f); pr.set ("echo_x_window", 150.0f);
+    auto e = ptfx::params::readEcho (pr.p.apvts);
+    REQUIRE (e.engine == 3);
+    REQUIRE (e.enginePitch == Approx (-7.5f).margin (0.01));
+    REQUIRE (e.engineFine == Approx (23.0f).margin (0.5));
+    REQUIRE (! e.pitchLoop);
+    REQUIRE (e.ghostShift == Approx (-120.0f).margin (0.5));
+    REQUIRE (e.ratioIndex == 4);
+    REQUIRE (e.engineWindowMs == Approx (150.0f).margin (0.5));
+
+    // The engine really runs: Ratio 2:3 at 400 ms puts taps at 400 and 600 ms after the latency; Style has no tap at 600 ms.
+    auto taps = [] (int engine)
+    {
+        Proc q;
+        q.set ("effect", 1.0f); q.set ("echo_timemode", 0.0f); q.set ("echo_time", 400.0f); q.set ("echo_fb", 50.0f);
+        q.set ("echo_sat", 0.0f); q.set ("echo_mix", 100.0f); q.set ("echo_usehost", 0.0f); q.set ("echo_lroffset", 0.0f);
+        q.set ("echo_x_engine", (float) engine); q.set ("echo_x_ratio", 1.0f);
+        q.silence (48000); // let the effect switch settle
+        juce::AudioBuffer<float> b (2, 96000);
+        b.clear(); b.setSample (0, 0, 1.0f); b.setSample (1, 0, 1.0f);
+        auto out = q.run (b);
+        const int lat = q.p.getLatencySamples();
+        return std::array<float, 2> { peakIn (out, lat + 19200 - 300, lat + 19200 + 300), peakIn (out, lat + 28800 - 300, lat + 28800 + 300) };
+    };
+    const auto ratio = taps (7);
+    const auto style = taps (0);
+    INFO ("ratio taps " << ratio[0] << " " << ratio[1] << " style taps " << style[0] << " " << style[1]);
+    REQUIRE (ratio[0] > 0.05f);
+    REQUIRE (ratio[1] > 0.05f);
+    REQUIRE (style[0] > 0.05f);
+    REQUIRE (style[1] < 0.001f);
+}
+
+TEST_CASE ("Echo: picking a Style still sets its engine and Style Edit values")
+{
+    Proc pr;
+    pr.set ("echo_x_engine", 5.0f);                      // a non-Style engine chosen: Style Edit values are still written by a style pick
+    ptfx::params::applyEchoStyle (pr.p.apvts, 11);
+    REQUIRE (ptfx::params::readEcho (pr.p.apvts).styleIndex == 11);
+    const auto& st = ptfx::Echo::styles()[11].edit;
+    REQUIRE (ptfx::params::readEcho (pr.p.apvts).style.lowF == Approx (st.lowF).margin (0.5));
+    REQUIRE (ptfx::params::readEcho (pr.p.apvts).style.satType == st.satType);
+    REQUIRE (ptfx::params::readEcho (pr.p.apvts).engine == 5); // the engine choice is not touched by a style pick
+}
+
+TEST_CASE ("Echo: the new presets load and play finite; the v0.5 presets are unchanged")
+{
+    const auto& all = factoryPresets (EffectId::echo);
+    REQUIRE (all.size() == 16);
+    const char* added[6] = { "Clear Tape Slap", "Shimmer Octave", "Vocal Fifth Echo", "Reverse Swell", "Ghost Trail", "Golden Taps" };
+    for (int i = 0; i < 6; ++i) REQUIRE (juce::String (all[(size_t) (10 + i)].name) == added[i]); // appended after the ten v0.5 ones
+    Proc pr;
+    pr.set ("effect", 1.0f);
+    for (int i = 10; i < 16; ++i)
+    {
+        const auto& fp = all[(size_t) i];
+        pr.p.presets.load (EffectId::echo, fp.category, fp.name);
+        INFO (fp.name);
+        REQUIRE (ptfx::params::readEcho (pr.p.apvts).engine != 0);
+        auto out = pr.run (sineBuffer (48000.0, 220.0f, 0.3f, 48000));
+        REQUIRE (allFiniteBuf (out));
+        REQUIRE (peakOf (out) < 4.0f);
+        REQUIRE (peakOf (out) > 0.05f);
+    }
+    // A v0.5 preset after an engine preset goes back to Style (loading resets the effect's parameters to defaults).
+    pr.p.presets.load (EffectId::echo, all[0].category, all[0].name);
+    REQUIRE (ptfx::params::readEcho (pr.p.apvts).engine == 0);
+    // Golden half: the v0.5 presets (names, order) and their numbers are the ones in Tests/Golden.h, checked in
+    // "Presets: every v0.5 factory preset sounds as it did".
+    int echoGolden = 0;
+    for (auto& g : golden::kPresets) if (g.effect == 1) { REQUIRE (juce::String (all[(size_t) echoGolden].name) == g.name); ++echoGolden; }
+    REQUIRE (echoGolden == 10);
 }
