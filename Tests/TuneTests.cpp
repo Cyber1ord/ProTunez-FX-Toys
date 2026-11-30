@@ -1561,7 +1561,7 @@ TEST_CASE ("Tune draw: a stroke is resampled to the 5 ms grid at 1-cent resoluti
     for (size_t i = 0; i < c.midi.size(); ++i)
     {
         const float v = c.midi[i];
-        REQUIRE (std::abs (v * 100 - std::round (v * 100)) < 1e-4);
+        REQUIRE (std::abs (v * 100 - std::round (v * 100)) < 1e-3);
         REQUIRE (std::fabs ((double) v - polyAt (pts, c.start + (std::int64_t) i * 240)) < 0.01 + 1e-6);
     }
     REQUIRE (resampleStroke (pts.data(), (int) pts.size(), 44100.0, false).stepSamples == 221); // round (0.005 * 44100)

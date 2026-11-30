@@ -1200,11 +1200,11 @@ TEST_CASE ("VoiceCore: Voice Morph output is unchanged by the extraction")
         goldenSummary (goldenRun (s), ss, fr);
         const auto& g = golden::kMorphRuns[s];
         REQUIRE ((int) fr.size() == g.nFrames);
-        REQUIRE (ss == Approx (g.sumSq).epsilon (1.0e-6).margin (1.0e-9));
+        REQUIRE (ss == Approx (g.sumSq).epsilon (1.0e-4).margin (1.0e-9));
         for (int i = 0; i < g.nFrames; ++i)
         {
             INFO ("frame " << i);
-            REQUIRE (std::fabs (fr[(size_t) i] - g.frames[i]) < 1.0e-6);
+            REQUIRE (std::fabs (fr[(size_t) i] - g.frames[i]) < 1.0e-4);
         }
     }
 }

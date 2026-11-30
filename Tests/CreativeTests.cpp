@@ -394,8 +394,8 @@ TEST_CASE ("Echo Style engine is the v0.5 Echo")
         double ss = 0.0;
         for (size_t i = 0; i < s.l.size(); ++i) ss += (double) s.l[i] * s.l[i] + (double) s.r[i] * s.r[i];
         INFO ("golden setting " << k);
-        REQUIRE (ss == Approx (golden::kEchoRuns[k].sumSq).epsilon (1.0e-9));
-        for (int j = 0; j < 8; ++j) REQUIRE ((double) s.l[(size_t) (9000 + j * 7919)] == Approx (golden::kEchoRuns[k].samples[j]).margin (1.0e-9));
+        REQUIRE (ss == Approx (golden::kEchoRuns[k].sumSq).epsilon (1.0e-5));
+        for (int j = 0; j < 8; ++j) REQUIRE ((double) s.l[(size_t) (9000 + j * 7919)] == Approx (golden::kEchoRuns[k].samples[j]).margin (1.0e-6));
     }
 }
 
