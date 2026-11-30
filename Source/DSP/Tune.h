@@ -17,6 +17,7 @@
 #include "Common.h"
 #include "Envelope.h"
 #include "Humanise.h"
+#include "TuneGraph.h"
 #include "VoiceCore.h"
 #include <algorithm>
 #include <atomic>
@@ -191,6 +192,7 @@ public:
         firDelay = envN / 8;
         stagger = std::max (1, (envN / 4) / (kVoices + 2));
         core.prepare (sr, 1);
+        log.prepare();
         fir.prepare (sr, envN);
         for (auto& d : dryLine) d.allocate (lookahead + firDelay + 8);
         for (auto& f : dcIn) f.setCutoff (10.0f, sr);
@@ -335,6 +337,19 @@ public:
         ++notesVer;
     }
     void allNotesOff() { numNotes = 0; ++notesVer; }
+
+    /** Graph capture (Task 8). The engine's input sample count and the host sample time at the start of the block map each analysis
+        hop to the host timeline. Nothing here allocates. */
+    void setTransport (const Transport& t) override
+    {
+        hostAtBlock = t.timeInSamples;
+        coreAtBlock = core.now();
+        hostPlaying = t.playing;
+    }
+    /** While on (and the host plays) every analysis hop is logged: host sample of the window centre, raw pitch (0 = unvoiced), confidence. */
+    void setCapture (bool on) { capture.store (on, std::memory_order_relaxed); }
+    PitchLog& pitchLog() { return log; }
+    const PitchLog& pitchLog() const { return log; }
     int droppedGrains() const
     {
         int d = voice.droppedGrains();
@@ -343,6 +358,11 @@ public:
     }
 
 private:
+    std::atomic<bool> capture { false };
+    PitchLog log;
+    std::int64_t hostAtBlock = 0;
+    double coreAtBlock = 0.0;
+    bool hostPlaying = false;
     static constexpr int kMaxNotes = 16, kRecs = 64, kRunHops = 3;
     static constexpr float kVibratoHz = 1.5f, kConfirmMs = 30.0f, kMinHystCents = 20.0f;
     static constexpr int kVoices = 4;
@@ -434,6 +454,8 @@ private:
     /** One detector hop: the contour split, the note choice and the glide (Rulings 5 and 6). */
     void onHop (const VoiceCore::Hop& h)
     {
+        if (hostPlaying && capture.load (std::memory_order_relaxed))
+            log.push ({ hostAtBlock + (std::int64_t) std::llround (h.centre - coreAtBlock), h.voiced && h.P > 0.0f ? (float) (sr / (double) h.P) : 0.0f, h.voiced ? h.conf : 0.0f });
         const double hopLen = 256.0 * sr / 48000.0;
         const double dt = prevCentre > 0.0 ? clampv (h.centre - prevCentre, 1.0, 0.05 * sr) : hopLen;
         prevCentre = h.centre;

@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 using namespace ptfx;
@@ -963,4 +964,305 @@ TEST_CASE ("Tune: correction plus 4 voices at the worst setting processes 1 s of
     WARN ("Tune CPU (lead + 4 voices, worst) " << ms << " ms per 1 s (target <= 200, guard 250)");
     REQUIRE (t.droppedGrains() == 0);
     REQUIRE (ms < 250.0);
+}
+
+// ---------------------------------------------------------------- v0.6 Task 8: Graph capture and note splitting
+#include "../Source/DSP/TuneGraph.h"
+
+namespace
+{
+struct SpecNote { double start, end, midi, scoopMs; }; // seconds; scoopMs > 0: the first scoopMs rise from 1.5 st below
+struct GraphTrack { std::vector<PitchPoint> pts; std::vector<SpecNote> truth; };
+
+/** A synthetic pitch-tracker output (one entry per 256-sample hop at 48 kHz) of the notes in `spec`: 5 Hz vibrato of +-30 cents
+    (note-local phase), 40 ms linear glides across touching notes, silence (hz 0) elsewhere, +-4 cent deterministic jitter, and
+    two one-hop octave-up outliers. */
+GraphTrack makeTrack (const std::vector<SpecNote>& spec, std::int64_t base, double tailS = 0.2)
+{
+    constexpr double sr = 48000.0, hop = 256.0;
+    GraphTrack g;
+    g.truth = spec;
+    const double endAll = spec.back().end + tailS;
+    unsigned lcg = 12345u;
+    int k = 0;
+    for (double t = 0.0; t < endAll; t += hop / sr, ++k)
+    {
+        double midi = -1.0;
+        for (size_t i = 0; i < spec.size(); ++i)
+        {
+            const SpecNote& s = spec[i];
+            if (t < s.start || t >= s.end) continue;
+            double c = s.midi;
+            if (s.scoopMs > 0.0 && t - s.start < s.scoopMs * 1.0e-3) c -= 1.5 * (1.0 - (t - s.start) / (s.scoopMs * 1.0e-3));
+            const double vib = 0.3 * std::sin (6.283185307179586 * 5.0 * (t - s.start));
+            midi = c + vib;
+            // glide across a touching boundary: +-20 ms around it
+            if (i + 1 < spec.size() && std::fabs (spec[i + 1].start - s.end) < 1.0e-9 && t > s.end - 0.020)
+            {
+                const double u = (t - (s.end - 0.020)) / 0.040;
+                midi = (1.0 - u) * (s.midi + vib) + u * (spec[i + 1].midi + 0.3 * std::sin (6.283185307179586 * 5.0 * (t - spec[i + 1].start)));
+            }
+            if (i > 0 && std::fabs (spec[i - 1].end - s.start) < 1.0e-9 && t < s.start + 0.020)
+            {
+                const double u = (t - (s.start - 0.020)) / 0.040;
+                midi = (1.0 - u) * (spec[i - 1].midi + 0.3 * std::sin (6.283185307179586 * 5.0 * (t - spec[i - 1].start))) + u * (s.midi + vib);
+            }
+            break;
+        }
+        PitchPoint p { base + (std::int64_t) std::llround (t * sr), 0.0f, 0.0f };
+        if (midi >= 0.0)
+        {
+            lcg = lcg * 1664525u + 1013904223u;
+            const double jit = ((double) (lcg >> 16) / 65535.0 - 0.5) * 0.08; // +-4 cents
+            double m = midi + jit;
+            if (k == 160 || k == 520) m += 12.0; // single-hop octave errors
+            p.hz = (float) (440.0 * std::pow (2.0, (m - 69.0) / 12.0));
+            p.conf = 0.9f;
+        }
+        g.pts.push_back (p);
+    }
+    return g;
+}
+
+std::vector<SpecNote> eightNotes()
+{
+    return { { 0.10, 0.70, 60, 0 },  { 0.70, 1.30, 64, 0 },  { 1.30, 1.90, 62, 0 },  { 1.95, 2.55, 67, 0 },
+             { 2.55, 3.15, 65, 0 },  { 3.15, 3.75, 69, 0 },  { 3.80, 4.40, 62, 30 }, { 4.40, 5.00, 71, 0 } };
+}
+} // namespace
+
+TEST_CASE ("PitchLog: records pitch against host time within one hop and never blocks")
+{
+    constexpr std::int64_t base = 1000000;
+    constexpr double sr = 48000.0;
+    constexpr int n = 48000;
+    auto capture = [&] (const Stereo& in, std::vector<PitchPoint>& got)
+    {
+        Tune t;
+        t.prepare (sr, 512);
+        t.setCapture (true);
+        Stereo s = in;
+        for (int i = 0; i < n; i += 512)
+        {
+            Transport tr;
+            tr.playing = true;
+            tr.timeInSamples = base + i;
+            t.setTransport (tr);
+            t.process (s.l.data() + i, s.r.data() + i, std::min (512, n - i));
+        }
+        got.assign (2000, PitchPoint {});
+        got.resize ((size_t) t.pitchLog().drain (got.data(), 2000));
+    };
+
+    // 1. a steady vowel: entries in host order, one per hop, pitch within 0.5 %
+    std::vector<PitchPoint> got;
+    capture (vowel (n, 150.0f, sr), got);
+    const int m = (int) got.size();
+    INFO ("entries " << m);
+    REQUIRE (m >= 180);
+    REQUIRE (m <= 190);
+    // the window-centre lag depends on the period (and is longer while unvoiced), so the spacing is 256 except where voicing changes
+    int regular = 0;
+    for (int i = 1; i < m; ++i)
+    {
+        const auto dh = got[(size_t) i].host - got[(size_t) i - 1].host;
+        REQUIRE (dh >= 1);
+        REQUIRE (dh <= 640);
+        regular += dh == 256;
+    }
+    REQUIRE (regular >= m - 8);
+    int voiced = 0;
+    for (const auto& p : got)
+        if (p.hz > 0.0f)
+        {
+            ++voiced;
+            REQUIRE (p.hz == Approx (150.0f).epsilon (0.005));
+            REQUIRE (p.host >= base - 1024);
+            REQUIRE (p.host <= base + n);
+        }
+    REQUIRE (voiced > 150);
+
+    // 2. time accuracy: a one-octave-per-second glide (f = 150 * 2^t), so a time error of one hop (5.3 ms) is a 0.37 % pitch error
+    Stereo g (n);
+    {
+        double ph = 0.0;
+        for (int i = 0; i < n; ++i)
+        {
+            const double f = 150.0 * std::pow (2.0, (double) i / sr);
+            ph += f / sr;
+            double y = 0.0;
+            for (int k = 1; (double) k * f < 6000.0; ++k)
+            {
+                const double hz = (double) k * f, e1 = (hz - 700.0) / 150.0, e2 = (hz - 1200.0) / 200.0;
+                y += (std::exp (-e1 * e1) + 0.6 * std::exp (-e2 * e2) + 0.05) * std::sin (6.283185307179586 * (double) k * ph);
+            }
+            g.l[(size_t) i] = g.r[(size_t) i] = (float) (0.1 * y);
+        }
+    }
+    capture (g, got);
+    int checked = 0;
+    double worst = 0.0, sumDt = 0.0, worstDt = 0.0;
+    for (const auto& p : got)
+    {
+        if (p.hz <= 0.0f) continue;
+        const double tSec = (double) (p.host - base) / sr;
+        if (tSec < 0.05 || tSec > 0.95) continue;
+        const double f = 150.0 * std::pow (2.0, tSec);
+        const double err = std::fabs (p.hz / f - 1.0);
+        worst = std::max (worst, err);
+        // the time at which the glide had this pitch, minus the logged host time (samples)
+        const double dt = (std::log2 ((double) p.hz / 150.0) - tSec) * sr;
+        sumDt += dt;
+        worstDt = std::max (worstDt, std::fabs (dt));
+        ++checked;
+    }
+    WARN ("glide: worst pitch error vs the host-time truth " << worst * 100.0 << " % over " << checked << " entries (one hop = 0.37 %); mean time offset "
+          << sumDt / std::max (1, checked) << " samples, worst " << worstDt);
+    REQUIRE (checked > 120);
+    REQUIRE (std::fabs (sumDt / checked) <= 256.0); // within one hop on average
+    REQUIRE (worst < 0.01);
+
+    // overflow drops the oldest and counts them
+    PitchLog lg;
+    lg.prepare (1024);
+    for (int i = 0; i < 1324; ++i) lg.push ({ (std::int64_t) i, 100.0f, 0.5f });
+    REQUIRE (lg.dropped() == 300);
+    std::vector<PitchPoint> o (2000);
+    const int c = lg.drain (o.data(), 2000);
+    REQUIRE (c == 1024);
+    REQUIRE (o[0].host == 300);
+    REQUIRE (o[1023].host == 1323);
+    REQUIRE (lg.dropped() == 300);
+    REQUIRE (lg.drain (o.data(), 2000) == 0);
+}
+
+TEST_CASE ("NoteSegmenter: a sung melody splits into the right notes")
+{
+    constexpr std::int64_t base = 7000000;
+    constexpr double sr = 48000.0;
+    const auto g = makeTrack (eightNotes(), base);
+    const auto notes = segmentNotes (g.pts.data(), (int) g.pts.size(), sr);
+    REQUIRE (notes.size() == 8);
+    const auto sp = eightNotes();
+    for (size_t i = 0; i < 8; ++i)
+    {
+        INFO ("note " << i);
+        const double tStart = (double) (notes[i].start - base) / sr, tEnd = (double) (notes[i].end - base) / sr;
+        REQUIRE (std::fabs (tStart - sp[i].start) <= 0.020);
+        REQUIRE (std::fabs (tEnd - sp[i].end) <= 0.020);
+        REQUIRE (std::fabs (notes[i].detectedMidi - (float) sp[i].midi) * 100.0f <= 5.0f);
+        REQUIRE (notes[i].targetMidi == notes[i].detectedMidi);
+        REQUIRE (notes[i].speedMs == 25.0f);
+        REQUIRE (notes[i].keepVibrato == 1.0f);
+        if (i > 0) REQUIRE (notes[i].start >= notes[i - 1].end);
+    }
+}
+
+TEST_CASE ("GraphNote text round-trips exactly and converts sample rates")
+{
+    std::vector<GraphNote> in;
+    for (int i = 0; i < 20; ++i)
+        in.push_back ({ 1000000 + 44100 * i, 1000000 + 44100 * i + 30000 + 7 * i, 60.0f + 0.1f * (float) i + 0.013f, 61.0f + 0.37f * (float) i, 5.0f + (float) i, 0.05f * (float) i });
+    in.push_back ({ 9000000000LL, 9000001234LL, 71.123456f, 69.0f, 0.0f, 0.0f });
+    const std::string txt = serialise (in, 44100.0);
+    REQUIRE (! txt.empty());
+    std::vector<GraphNote> out;
+    double sr = 0.0;
+    REQUIRE (parse (txt, out, sr));
+    REQUIRE (sr == 44100.0);
+    REQUIRE (out.size() == in.size());
+    for (size_t i = 0; i < in.size(); ++i)
+    {
+        REQUIRE (out[i].start == in[i].start);
+        REQUIRE (out[i].end == in[i].end);
+        REQUIRE (std::memcmp (&out[i].detectedMidi, &in[i].detectedMidi, 4) == 0);
+        REQUIRE (std::memcmp (&out[i].targetMidi, &in[i].targetMidi, 4) == 0);
+        REQUIRE (std::memcmp (&out[i].speedMs, &in[i].speedMs, 4) == 0);
+        REQUIRE (std::memcmp (&out[i].keepVibrato, &in[i].keepVibrato, 4) == 0);
+    }
+    REQUIRE (serialise (out, sr) == txt);
+
+    auto conv = out;
+    rescale (conv, 44100.0, 48000.0);
+    for (size_t i = 0; i < in.size(); ++i)
+    {
+        REQUIRE (std::llabs (conv[i].start - (std::int64_t) std::llround ((double) in[i].start * 48000.0 / 44100.0)) <= 1);
+        REQUIRE (std::llabs (conv[i].end - (std::int64_t) std::llround ((double) in[i].end * 48000.0 / 44100.0)) <= 1);
+        REQUIRE (conv[i].targetMidi == in[i].targetMidi);
+    }
+
+    std::vector<GraphNote> junk;
+    double s2 = 0.0;
+    REQUIRE (! parse ("", junk, s2));
+    REQUIRE (! parse ("nonsense 1 2 3", junk, s2));
+    REQUIRE (! parse (txt.substr (0, txt.size() / 2 + 3), junk, s2)); // truncated mid-line
+    std::vector<GraphNote> none;
+    REQUIRE (parse (serialise (none, 48000.0), junk, s2));
+    REQUIRE (junk.empty());
+    REQUIRE (s2 == 48000.0);
+}
+
+TEST_CASE ("Tune graph: re-tracking a range replaces only the notes inside it")
+{
+    constexpr std::int64_t base = 3000000;
+    constexpr double sr = 48000.0;
+    auto sp = eightNotes();
+    sp.resize (6);
+    const auto g = makeTrack (sp, base);
+    auto notes = segmentNotes (g.pts.data(), (int) g.pts.size(), sr);
+    REQUIRE (notes.size() == 6);
+    notes[2].targetMidi += 1.0f; notes[2].speedMs = 80.0f; // notes 3 and 4 are edited
+    notes[3].targetMidi -= 0.5f; notes[3].keepVibrato = 0.2f;
+    const auto before = notes;
+    const std::int64_t from = notes[1].start, to = notes[2].end; // notes 2 and 3
+    std::vector<PitchPoint> part;
+    for (const auto& p : g.pts) if (p.host >= from && p.host < to) part.push_back (p);
+    const auto fresh = segmentNotes (part.data(), (int) part.size(), sr);
+    replaceNotesInRange (notes, fresh, from, to);
+    REQUIRE (notes.size() == 6);
+    for (size_t i : { (size_t) 0, (size_t) 3, (size_t) 4, (size_t) 5 })
+    {
+        REQUIRE (notes[i].start == before[i].start);
+        REQUIRE (notes[i].end == before[i].end);
+        REQUIRE (notes[i].targetMidi == before[i].targetMidi);
+        REQUIRE (notes[i].detectedMidi == before[i].detectedMidi);
+        REQUIRE (notes[i].speedMs == before[i].speedMs);
+        REQUIRE (notes[i].keepVibrato == before[i].keepVibrato);
+    }
+    for (size_t i : { (size_t) 1, (size_t) 2 })
+    {
+        REQUIRE (notes[i].targetMidi == notes[i].detectedMidi); // edits gone: new detections
+        REQUIRE (notes[i].speedMs == 25.0f);
+        REQUIRE (notes[i].keepVibrato == 1.0f);
+        REQUIRE (notes[i].start >= from - 512);
+        REQUIRE (notes[i].end <= to + 512);
+    }
+    REQUIRE (notes[2].detectedMidi != before[2].targetMidi);
+    for (size_t i = 1; i < notes.size(); ++i) REQUIRE (notes[i].start >= notes[i - 1].end);
+}
+
+TEST_CASE ("Tune graph: the note list is capped at 4096 and the capture ring at 2^18 hops without blocking")
+{
+    REQUIRE (GraphSnapshot::kMaxNotes == 4096);
+    REQUIRE (PitchLog::kDefaultCapacity == (1 << 18));
+    std::vector<GraphNote> many;
+    for (int i = 0; i < 5000; ++i) many.push_back ({ (std::int64_t) i * 1000, (std::int64_t) i * 1000 + 500, 60.0f, 60.0f });
+    GraphSnapshot snap;
+    snap.set (many);
+    REQUIRE (snap.size() == 4096);
+    REQUIRE (snap.targetMidiAt (4095 * 1000 + 10, 50.0f) == 60.0f);
+    REQUIRE (snap.targetMidiAt (4096 * 1000 + 10, 50.0f) == 50.0f); // beyond the cap: not a note
+
+    PitchLog lg;
+    lg.prepare();
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::uint64_t total = (1u << 18) + 5000u;
+    for (std::uint64_t i = 0; i < total; ++i) lg.push ({ (std::int64_t) i, 200.0f, 0.9f });
+    const double ms = std::chrono::duration<double, std::milli> (std::chrono::steady_clock::now() - t0).count();
+    REQUIRE (lg.dropped() == 5000);
+    REQUIRE (lg.pushed() == total);
+    REQUIRE (ms < 100.0);
+    std::vector<PitchPoint> out (1 << 18);
+    REQUIRE (lg.drain (out.data(), 1 << 18) == (1 << 18));
+    REQUIRE (out[0].host == 5000);
 }

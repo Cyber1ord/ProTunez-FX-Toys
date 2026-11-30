@@ -898,3 +898,116 @@ TEST_CASE ("Tune: every factory preset loads and plays finite")
         REQUIRE (peakOf (out) < 4.0f);
     }
 }
+
+// ---------------------------------------------------------------- v0.6 Task 8: Tune Graph capture and state
+#include "../Source/DSP/TuneGraph.h"
+#include <cstdlib>
+#include <new>
+
+namespace
+{
+std::atomic<bool> gCountAllocs { false };
+std::atomic<long> gAllocs { 0 };
+} // namespace
+
+// Test-only allocation counter (Task 8 test 6 uses it for the capture path; Task 9 reuses it).
+void* operator new (std::size_t n)
+{
+    if (gCountAllocs.load (std::memory_order_relaxed)) gAllocs.fetch_add (1, std::memory_order_relaxed);
+    if (void* p = std::malloc (n != 0 ? n : 1)) return p;
+    throw std::bad_alloc();
+}
+void operator delete (void* p) noexcept { std::free (p); }
+void operator delete (void* p, std::size_t) noexcept { std::free (p); }
+
+namespace
+{
+std::vector<ptfx::GraphNote> demoNotes (int n)
+{
+    std::vector<ptfx::GraphNote> v;
+    for (int i = 0; i < n; ++i)
+        v.push_back ({ 1000000 + 48000LL * i, 1000000 + 48000LL * i + 30000, 60.0f + 0.01f * (float) i, 61.0f + 0.37f * (float) (i % 7), 5.0f + (float) i, 0.1f * (float) (i % 10) });
+    return v;
+}
+} // namespace
+
+TEST_CASE ("Tune graph state survives saving and reloading the session")
+{
+    const auto notes = demoNotes (12);
+    juce::MemoryBlock blob;
+    {
+        Proc a;
+        a.p.setGraphNotes (notes);
+        REQUIRE (a.p.getGraphNotes().size() == 12);
+        a.p.getStateInformation (blob);
+    }
+    {
+        Proc b; // prepared at the same rate
+        REQUIRE (b.p.getGraphNotes().empty());
+        b.p.setStateInformation (blob.getData(), (int) blob.getSize());
+        const auto got = b.p.getGraphNotes();
+        REQUIRE (got.size() == notes.size());
+        for (size_t i = 0; i < notes.size(); ++i)
+        {
+            REQUIRE (got[i].start == notes[i].start);
+            REQUIRE (got[i].end == notes[i].end);
+            REQUIRE (got[i].detectedMidi == notes[i].detectedMidi);
+            REQUIRE (got[i].targetMidi == notes[i].targetMidi);
+            REQUIRE (got[i].speedMs == notes[i].speedMs);
+            REQUIRE (got[i].keepVibrato == notes[i].keepVibrato);
+        }
+    }
+    {
+        Proc c (44100.0); // a session saved at 48 kHz opened at 44.1 kHz: positions follow the rate
+        c.p.setStateInformation (blob.getData(), (int) blob.getSize());
+        const auto got = c.p.getGraphNotes();
+        REQUIRE (got.size() == notes.size());
+        for (size_t i = 0; i < notes.size(); ++i)
+            REQUIRE (std::llabs (got[i].start - (std::int64_t) std::llround ((double) notes[i].start * 44100.0 / 48000.0)) <= 1);
+    }
+}
+
+TEST_CASE ("Tune graph: tracking a take in the plug-in, and the caps never block or allocate on the audio thread")
+{
+    Proc pr;
+    pr.set ("effect", 8.0f);
+    pr.set ("tune_mix", 100.0f);
+    FakePlayHead head;
+    pr.p.setPlayHead (&head);
+    pr.silence (24000);
+    const auto s = ptfx::test::vowel (96000, 220.0f, 48000.0);
+    juce::AudioBuffer<float> in (2, 96000);
+    for (int i = 0; i < 96000; ++i) { in.setSample (0, i, s.l[(size_t) i]); in.setSample (1, i, s.l[(size_t) i]); }
+    pr.p.startGraphTracking();
+    juce::MidiBuffer midi;
+    gAllocs.store (0); // the counter itself works: one deliberate allocation is seen
+    gCountAllocs.store (true);
+    { std::vector<int> probe (1000, 1); volatile int sink = probe[500]; (void) sink; }
+    gCountAllocs.store (false);
+    REQUIRE (gAllocs.load() >= 1);
+    gAllocs.store (0);
+    gCountAllocs.store (true);
+    for (int i = 0; i < 96000; i += 512)
+    {
+        juce::AudioPlayHead::PositionInfo info;
+        info.setTimeInSamples (2000000 + i); info.setIsPlaying (true); info.setBpm (120.0);
+        head.pos = info;
+        juce::AudioBuffer<float> sub (in.getArrayOfWritePointers(), 2, i, std::min (512, 96000 - i));
+        pr.p.processBlock (sub, midi);
+    }
+    gCountAllocs.store (false);
+    REQUIRE (gAllocs.load() == 0);
+    pr.p.stopGraphTracking();
+    pr.p.setPlayHead (nullptr);
+    const auto g = pr.p.getGraphNotes();
+    REQUIRE (g.size() == 1);
+    REQUIRE (g[0].detectedMidi == Approx (57.0f).margin (0.1)); // A3 = 220 Hz
+    REQUIRE (std::llabs (g[0].start - 2000000) < 4000);
+    REQUIRE (std::llabs (g[0].end - (2000000 + 96000)) < 4000);
+
+    // the note list is capped at 4096; the overflow is counted and shown
+    pr.p.setGraphNotes (demoNotes (5000));
+    REQUIRE (pr.p.getGraphNotes().size() == 4096);
+    REQUIRE (pr.p.graphNotesDropped() == 904);
+    REQUIRE (pr.p.getGraphMessage().contains ("4096"));
+}

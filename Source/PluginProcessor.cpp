@@ -92,6 +92,13 @@ void ProTunezFXToysProcessor::prepareToPlay (double sampleRate, int samplesPerBl
     running.store ((int) getActiveEffect());
     pending = running.load();
     setLatencySamples (lat);
+    if (graphSr > 0.0 && graphSr != sampleRate) // a graph kept at another rate follows the session rate
+    {
+        ptfx::rescale (graphNotes, graphSr, sampleRate);
+        graphSr = sampleRate;
+        writeGraphToState();
+    }
+    prepared = true;
 }
 
 void ProTunezFXToysProcessor::runEffect (EffectId e, float* l, float* r, int n)
@@ -260,6 +267,91 @@ RhythmPattern ProTunezFXToysProcessor::getEchoPattern() const
     return patternFromString (apvts.state.getProperty ("echoPattern").toString());
 }
 
+// ---- Tune Graph (Task 8)
+void ProTunezFXToysProcessor::writeGraphToState()
+{
+    apvts.state.setProperty ("tuneGraph", graphNotes.empty() ? juce::String() : juce::String (serialise (graphNotes, graphSr)), nullptr);
+}
+
+void ProTunezFXToysProcessor::loadGraphFromState()
+{
+    graphNotes.clear();
+    graphSr = 0.0;
+    graphDropped = 0;
+    graphMessage = {};
+    const auto text = apvts.state.getProperty ("tuneGraph").toString().toStdString();
+    std::vector<GraphNote> v;
+    double fileSr = 0.0;
+    if (! text.empty() && parse (text, v, fileSr))
+    {
+        graphNotes = std::move (v);
+        graphSr = fileSr;
+        if (prepared && graphSr != sr)
+        {
+            rescale (graphNotes, graphSr, sr);
+            graphSr = sr;
+            writeGraphToState();
+        }
+    }
+}
+
+void ProTunezFXToysProcessor::setGraphNotes (std::vector<GraphNote> notes)
+{
+    graphDropped = 0;
+    graphMessage = {};
+    if ((int) notes.size() > GraphSnapshot::kMaxNotes)
+    {
+        graphDropped = (int) notes.size() - GraphSnapshot::kMaxNotes;
+        notes.resize ((size_t) GraphSnapshot::kMaxNotes);
+        graphMessage = "The graph holds at most " + juce::String (GraphSnapshot::kMaxNotes) + " notes; " + juce::String (graphDropped) + " were not kept.";
+    }
+    graphNotes = std::move (notes);
+    graphSr = sr;
+    writeGraphToState();
+}
+
+void ProTunezFXToysProcessor::startGraphTracking()
+{
+    captured.clear();
+    captureLost = 0;
+    graphMessage = {};
+    tune.pitchLog().clear();
+    graphTracking = true;
+    tune.setCapture (true);
+}
+
+void ProTunezFXToysProcessor::drainGraphCapture()
+{
+    PitchPoint buf[1024];
+    for (;;)
+    {
+        const int n = tune.pitchLog().drain (buf, 1024);
+        if (n <= 0) break;
+        for (int i = 0; i < n; ++i)
+        {
+            if (captured.size() < kMaxCaptured) captured.push_back (buf[i]);
+            else ++captureLost;
+        }
+    }
+    if (graphCaptureDropped() > 0)
+        graphMessage = "Capture is full: " + juce::String (graphCaptureDropped()) + " pitch readings were lost. Track shorter takes.";
+}
+
+void ProTunezFXToysProcessor::stopGraphTracking()
+{
+    tune.setCapture (false);
+    drainGraphCapture();
+    graphTracking = false;
+    if (captured.empty()) return;
+    const auto fresh = segmentNotes (captured.data(), (int) captured.size(), sr);
+    const std::int64_t pad = (std::int64_t) std::llround (256.0 * sr / 48000.0);
+    replaceNotesInRange (graphNotes, fresh, captured.front().host - pad, captured.back().host + pad);
+    const auto keepMessage = graphMessage;
+    setGraphNotes (graphNotes);
+    if (graphMessage.isEmpty()) graphMessage = keepMessage;
+    captured.clear();
+}
+
 void ProTunezFXToysProcessor::getStateInformation (juce::MemoryBlock& destData)
 {
     if (auto xml = apvts.copyState().createXml()) copyXmlToBinary (*xml, destData);
@@ -274,6 +366,7 @@ void ProTunezFXToysProcessor::setStateInformation (const void* data, int sizeInB
         {
             apvts.replaceState (state);
             setEchoPattern (getEchoPattern());
+            loadGraphFromState();
         }
     }
 }

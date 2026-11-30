@@ -64,6 +64,24 @@ public:
     struct TuneMeter { float cents; int target; };
     TuneMeter getTuneMeter() const { return { tune.detectedCents(), tune.targetMidi() }; }
 
+    // ---- Tune Graph (Task 8). All of these are message-thread functions; the audio thread only writes the capture ring.
+    /** Starts logging the sung pitch against host time (the running effect must be Tune and the host playing). */
+    void startGraphTracking();
+    /** Stops logging, drains the ring, splits the take into notes and replaces the notes of the tracked host range (others keep their edits). */
+    void stopGraphTracking();
+    /** Moves what the audio thread logged into the capture list (call from a timer while tracking; stopGraphTracking does it too). */
+    void drainGraphCapture();
+    bool isGraphTracking() const { return graphTracking; }
+    /** The graph's notes (host samples at the session rate once prepareToPlay has run). */
+    std::vector<ptfx::GraphNote> getGraphNotes() const { return graphNotes; }
+    /** Replaces the graph: at most 4096 notes are kept (the rest are counted and a message is set), and the text goes into the session state. */
+    void setGraphNotes (std::vector<ptfx::GraphNote> notes);
+    int graphNotesDropped() const { return graphDropped; }
+    /** Capture hops lost because the 2^18-hop ring or the capture list overflowed. */
+    int graphCaptureDropped() const { return (int) (tune.pitchLog().dropped() + captureLost); }
+    /** What the Graph screen shows as a warning ("" = nothing to say). */
+    juce::String getGraphMessage() const { return graphMessage; }
+
     /** Echo's custom rhythm pattern (from the Rhythm editor). Message thread only. */
     void setEchoPattern (const ptfx::RhythmPattern& p);
     ptfx::RhythmPattern getEchoPattern() const;
@@ -106,6 +124,16 @@ private:
     ptfx::Plate plate;
     ptfx::Morph morph;
     ptfx::Tune tune;
+    void loadGraphFromState();
+    void writeGraphToState();
+    std::vector<ptfx::GraphNote> graphNotes;
+    double graphSr = 0.0;
+    int graphDropped = 0;
+    juce::String graphMessage;
+    std::vector<ptfx::PitchPoint> captured;
+    std::uint64_t captureLost = 0;
+    bool graphTracking = false, prepared = false;
+    static constexpr size_t kMaxCaptured = (size_t) 1 << 20;
     ptfx::Crossfader fader;
     std::atomic<int> running { 0 };
     int pending = 0;
