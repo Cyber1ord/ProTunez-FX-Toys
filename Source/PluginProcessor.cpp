@@ -38,7 +38,7 @@ Effect* ProTunezFXToysProcessor::engine (EffectId e)
         case EffectId::echo:  return &echo;
         case EffectId::plate: return &plate;
         case EffectId::morph: return &morph;
-        case EffectId::wider: case EffectId::filter: case EffectId::crystal: case EffectId::space:
+        case EffectId::wider: case EffectId::filter: case EffectId::crystal: case EffectId::space: case EffectId::tune: case EffectId::freeze:
         default:              return nullptr; // not built yet: passes audio through
     }
 }
@@ -63,7 +63,7 @@ void ProTunezFXToysProcessor::pushParams (EffectId e)
         case EffectId::echo:  echo.setParams (params::readEcho (apvts)); break;
         case EffectId::plate: plate.setParams (params::readPlate (apvts)); break;
         case EffectId::morph: morph.setParams (params::readMorph (apvts)); break;
-        case EffectId::wider: case EffectId::filter: case EffectId::crystal: case EffectId::space:
+        case EffectId::wider: case EffectId::filter: case EffectId::crystal: case EffectId::space: case EffectId::tune: case EffectId::freeze:
         default: break;
     }
 }

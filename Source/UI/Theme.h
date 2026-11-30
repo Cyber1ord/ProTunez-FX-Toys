@@ -21,7 +21,7 @@ const juce::Colour led { 0xff050506 };
 inline juce::Colour accent (EffectId e)
 {
     static const juce::uint32 c[kNumEffects] = { 0xffff7a3d, 0xff3dd6c8, 0xff9b7bff, 0xffff5aa8,
-                                                 0xff5aa8ff, 0xff7be05a, 0xffbfe9ff, 0xff3d7bff };
+                                                 0xff5aa8ff, 0xff7be05a, 0xffbfe9ff, 0xff3d7bff, 0xffffd23d, 0xffc8d0dc };
     return juce::Colour (c[(int) e]);
 }
 

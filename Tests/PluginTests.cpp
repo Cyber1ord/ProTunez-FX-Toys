@@ -116,6 +116,8 @@ TEST_CASE ("Presets: next wraps from the last preset to the first")
 
 // ---------------------------------------------------------------- whole-processor checks (review fixes)
 #include "../Source/PluginProcessor.h"
+#include "../Source/UI/Header.h"
+#include "../Source/UI/Theme.h"
 
 namespace
 {
@@ -172,7 +174,7 @@ TEST_CASE ("Review fix: reported latency never changes and every effect lines up
     const int lat = pr.p.getLatencySamples();
     REQUIRE (lat == ProTunezFXToysProcessor::latencyFor (48000.0));
     REQUIRE (lat == 1088);
-    for (int e : { 0, 1, 2, 3, 4 }) // 4 = Wider, not built yet
+    for (int e : { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 }) // 4-9 are not built yet (padded pass-through)
     {
         pr.set ("effect", (float) e);
         pr.silence (48000);
@@ -690,4 +692,82 @@ TEST_CASE ("Transport: the processor hands host bpm, ppq, sample time and play s
     CHECK (probe.last.timeInSamples == 0);
     CHECK_FALSE (probe.last.playing);
     pr.p.setPlayHead (nullptr);
+}
+
+// ---------------------------------------------------------------- v0.6 Task 2: Tune and Freeze appended
+TEST_CASE ("Effect menu: 10 entries, v0.5 entries 0-7 unchanged, Tune and Freeze appended")
+{
+    REQUIRE (kNumEffects == 10);
+    REQUIRE ((int) EffectId::tune == 8);
+    REQUIRE ((int) EffectId::freeze == 9);
+    const char* names[10] = { "Heat", "Echo", "Plate", "Voice Morph", "Wider", "Filter", "Crystal Echo", "Space", "Tune", "Freeze" };
+    for (int i = 0; i < 10; ++i)
+        REQUIRE (juce::String (effectName ((EffectId) i)) == names[i]);
+    Proc pr;
+    auto* c = dynamic_cast<juce::AudioParameterChoice*> (pr.p.apvts.getParameter ("effect"));
+    REQUIRE (c != nullptr);
+    REQUIRE (c->choices.size() == 10);
+    for (int i = 0; i < 10; ++i)
+        REQUIRE (c->choices[i] == names[i]);
+    REQUIRE (c->getIndex() == 0);
+    REQUIRE (dynamic_cast<juce::RangedAudioParameter*> (c)->convertFrom0to1 (dynamic_cast<juce::RangedAudioParameter*> (c)->getDefaultValue()) == Approx (0.0f));
+}
+
+TEST_CASE ("Effect menu: every table has a real entry for every effect")
+{
+    for (int i = 0; i < kNumEffects; ++i)
+    {
+        INFO ("effect " << i);
+        REQUIRE (effectName ((EffectId) i) != nullptr);
+        REQUIRE (effectLike ((EffectId) i) != nullptr);
+        REQUIRE (effectPrefix ((EffectId) i) != nullptr);
+        REQUIRE (juce::String (effectName ((EffectId) i)).isNotEmpty());
+        REQUIRE (juce::String (effectLike ((EffectId) i)).isNotEmpty());
+        REQUIRE (juce::String (effectPrefix ((EffectId) i)).endsWithChar ('_'));
+        for (int j = 0; j < kNumEffects; ++j)
+            if (i != j) REQUIRE (! juce::String (effectPrefix ((EffectId) i)).startsWith (effectPrefix ((EffectId) j)));
+        for (int j = i + 1; j < kNumEffects; ++j)
+            REQUIRE (ui::accent ((EffectId) i).getARGB() != ui::accent ((EffectId) j).getARGB());
+    }
+}
+
+TEST_CASE ("Effect menu: Wider and Filter stay coming soon and keep their names")
+{
+    REQUIRE (! isBuilt (EffectId::wider));
+    REQUIRE (! isBuilt (EffectId::filter));
+    REQUIRE (! isBuilt (EffectId::tune));   // Task 7 flips these
+    REQUIRE (! isBuilt (EffectId::freeze)); // Task 15 flips these
+    REQUIRE (juce::String (effectName (EffectId::wider)) == "Wider");
+    REQUIRE (juce::String (effectName (EffectId::filter)) == "Filter");
+
+    Proc pr;
+    ui::Header h (pr.p);
+    juce::ComboBox* box = nullptr;
+    for (auto* ch : h.getChildren())
+        if (auto* cb = dynamic_cast<juce::ComboBox*> (ch)) box = cb;
+    REQUIRE (box != nullptr);
+    REQUIRE (box->getNumItems() == 10);
+    for (int id = 1; id <= 10; ++id)
+    {
+        INFO ("menu item " << id);
+        const bool soon = id >= 5; // Wider, Filter, Crystal Echo, Space, Tune, Freeze
+        REQUIRE (box->isItemEnabled (id) == ! soon);
+    }
+}
+
+TEST_CASE ("Sessions: selecting Tune or Freeze saves and restores index 8 or 9")
+{
+    for (int idx : { 8, 9 })
+    {
+        INFO ("effect index " << idx);
+        Proc a;
+        a.set ("effect", (float) idx);
+        REQUIRE ((int) a.p.getActiveEffect() == idx);
+        juce::MemoryBlock blob;
+        a.p.getStateInformation (blob);
+        Proc b;
+        b.p.setStateInformation (blob.getData(), (int) blob.getSize());
+        REQUIRE ((int) b.p.getActiveEffect() == idx);
+        REQUIRE (juce::String (effectName (b.p.getActiveEffect())) == (idx == 8 ? "Tune" : "Freeze"));
+    }
 }

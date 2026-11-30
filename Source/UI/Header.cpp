@@ -4,7 +4,7 @@ namespace ptfx::ui
 {
 Header::Header (ProTunezFXToysProcessor& p) : proc (p), bypass (p.apvts, "bypass", "BYPASS", col::brand)
 {
-    // Effect menu: all 8, the unbuilt ones greyed out with "coming soon".
+    // Effect menu: all 10, the unbuilt ones greyed out with "coming soon".
     for (int i = 0; i < kNumEffects; ++i)
     {
         const auto e = (EffectId) i;
