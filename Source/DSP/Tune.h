@@ -366,6 +366,7 @@ private:
     double coreAtBlock = 0.0;
     bool hostPlaying = false;
     const GraphSnapshot* graph = nullptr;
+    bool curveTail = false; // a drawn span was just left and its correction has not died away yet
     static constexpr int kMaxNotes = 16, kRecs = 64, kRunHops = 3;
     static constexpr float kGraphEditMidi = 1.0e-3f; // a graph note whose target is within this of its detected pitch is untouched
     static constexpr float kVibratoHz = 1.5f, kConfirmMs = 30.0f, kMinHystCents = 20.0f;
@@ -466,7 +467,7 @@ private:
         if (! h.voiced)
         {
             unvoicedFor += dt;
-            if (unvoicedFor > 0.15 * sr) { inited = false; wasActive = false; curNote = pendNote = -1; tgtMidi.store (-1, std::memory_order_relaxed); }
+            if (unvoicedFor > 0.15 * sr) { inited = false; wasActive = false; curveTail = false; curNote = pendNote = -1; tgtMidi.store (-1, std::memory_order_relaxed); }
             const Rec* last = recCount > 0 ? &recs[recHead] : nullptr;
             run = 0;
             pushRec (h.centre, last ? last->outAbs : 0.0f, last ? last->a : 0.0f, last ? last->c : 0.0f, last ? last->note : -1, last ? last->vib : 0.0f);
@@ -509,7 +510,21 @@ private:
             curNote = -1; pendNote = -1; confirmFor = 0.0;
             hopNatural = 1.0f; // untouched: while a correction is let go of, nothing of the sung contour is removed
             if (p.correct && hostPlaying && graph != nullptr)
-                if (const GraphNote* g = graph->noteAt (hostAtBlock + (std::int64_t) std::llround (h.centre - coreAtBlock)))
+            {
+                const std::int64_t hostHop = hostAtBlock + (std::int64_t) std::llround (h.centre - coreAtBlock);
+                float drawn = 0.0f;
+                if (graph->curveAt (hostHop, drawn))
+                {
+                    // Task 10: a drawn curve wins over the note blocks: followed exactly (Speed 0, Keep vibrato 0). Entering is smoothed by the
+                    // 10 ms floor of the correction amount `a`, leaving by the release below.
+                    graphHn = (int) std::lround (drawn);
+                    curNote = graphHn;
+                    graphTargetC = 100.0f * drawn;
+                    hopSpeed = 0.0f;
+                    hopNatural = 0.0f;
+                    curveTail = true;
+                }
+                else if (const GraphNote* g = graph->noteAt (hostHop))
                 {
                     graphHn = (int) std::lround (g->targetMidi);
                     if (std::fabs (g->targetMidi - g->detectedMidi) > kGraphEditMidi)
@@ -521,6 +536,12 @@ private:
                         hopNatural = g->keepVibrato;
                     }
                 }
+            }
+            if (curNote < 0 && curveTail)
+            {
+                hopSpeed = 10.0f; // leaving a drawn span: let go over 10 ms, and keep the vibrato removed until the correction is gone
+                hopNatural = 0.0f;
+            }
         }
         else if (! p.correct) curNote = -1;
         else if (useMidi) curNote = heldTarget (midi);
@@ -563,6 +584,7 @@ private:
             a += ga * (aT - a);
         }
         if (aT == 0.0f && a < 1.0e-3f) { a = 0.0f; e = 0.0f; }
+        if (a == 0.0f || ! graphMode) curveTail = false;
         if (fresh)
         {
             // the run began kRunHops - 1 hops ago: give those hops the glide they would have had (they are not yet all heard)

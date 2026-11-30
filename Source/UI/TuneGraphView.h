@@ -1,6 +1,8 @@
-// Tune Graph editor (v0.6 Task 9): the note blocks of a tracked take on the host timeline, drawn over a piano-roll pitch axis.
+// Tune Graph editor (v0.6 Tasks 9-10): the note blocks of a tracked take on the host timeline, drawn over a piano-roll pitch axis.
 // Drag a block up or down to retarget it (whole semitones; Shift = cents), double-click to split, JOIN, SNAP ALL, UNDO / REDO (32 steps),
 // per-note Speed and Keep vibrato. TRACK starts and stops capturing the sung pitch while the host plays.
+// DRAW draws the pitch curve freehand with the mouse (5 ms grid, 1 cent; SNAP rounds to semitones, Shift inverts it); a drawn curve
+// overrides the blocks inside its span. ERASE removes drawn curve under a drag. Strokes and erases share the 32-step undo with block edits.
 #pragma once
 
 #include "../DSP/TuneGraph.h"
@@ -25,6 +27,18 @@ public:
     juce::Rectangle<float> blockBounds (int i) const;
     float pixelsPerSemitone() const;
     std::int64_t hostAtX (float x) const;
+
+    enum class Tool { select, draw, erase };
+    void setTool (Tool t);
+    Tool tool() const { return currentTool; }
+    /** SPLIT mode: a click on a block cuts it there. Choosing DRAW or ERASE turns it off. */
+    void setSplitMode (bool on);
+    bool splitModeOn() const { return splitMode; }
+    /** SNAP for DRAW: strokes round to whole semitones (Shift while drawing inverts it). */
+    void setSnap (bool b);
+    bool snap() const { return snapOn; }
+    float midiAtY (float y) const;
+    float xOfHost (std::int64_t host) const;
 
     bool splitAt (std::int64_t host);
     bool joinSelected();
@@ -56,7 +70,6 @@ private:
     int hit (juce::Point<float>) const;
     void updateSliders();
     void reloadIfChanged();
-    float xOfHost (std::int64_t host) const;
 
     ProTunezFXToysProcessor& proc;
     GraphEditor editor;
@@ -70,7 +83,12 @@ private:
     juce::TextButton trackBtn { "TRACK" }, splitBtn { "SPLIT" }, joinBtn { "JOIN" }, snapBtn { "SNAP ALL" }, undoBtn { "UNDO" }, redoBtn { "REDO" }, fitBtn { "FIT" };
     juce::Slider speedSlider, keepSlider;
     juce::Label speedLabel, keepLabel;
-    bool splitMode = false;
+    bool splitMode = false, snapOn = false;
+    Tool currentTool = Tool::select;
+    std::vector<StrokePoint> stroke;       // the stroke being drawn
+    std::int64_t eraseA = 0, eraseB = 0;   // the host range being erased
+    bool shiftAtEnd = false;
+    juce::TextButton drawBtn { "DRAW" }, eraseBtn { "ERASE" }, snapDrawBtn { "SNAP" };
     bool updatingSliders = false;
     juce::uint32 lastCommitMs = 0;
 };

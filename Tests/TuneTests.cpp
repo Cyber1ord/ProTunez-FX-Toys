@@ -1488,3 +1488,373 @@ TEST_CASE ("Tune graph: the snapshot hand-over frees old lists only when the aud
     REQUIRE (h.begin()->targetMidiAt (50, 0.0f) == 62.0f);
     h.end();
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Task 10: freehand drawing of the pitch curve
+// ---------------------------------------------------------------------------------------------------------------------
+namespace
+{
+constexpr std::int64_t kDrawBase = 1000000;
+
+/** 7 irregular mouse points over 103 ms (4944 samples at 48 kHz), MIDI between 60.37 and 61.62. */
+std::vector<StrokePoint> irregularStroke()
+{
+    const std::int64_t off[7] = { 0, 500, 1300, 2000, 3100, 4100, 4944 };
+    const float midi[7] = { 60.37f, 60.9f, 61.2f, 60.8f, 61.62f, 61.1f, 61.4f };
+    std::vector<StrokePoint> v;
+    for (int i = 0; i < 7; ++i) v.push_back ({ kDrawBase + off[i], midi[i] });
+    return v;
+}
+
+/** Linear interpolation of a polyline at `host` (points in time order). */
+double polyAt (const std::vector<StrokePoint>& p, std::int64_t host)
+{
+    for (size_t i = 1; i < p.size(); ++i)
+        if (host <= p[i].host)
+        {
+            const double w = (double) (host - p[i - 1].host) / (double) (p[i].host - p[i - 1].host);
+            return (double) p[i - 1].midi + w * ((double) p[i].midi - (double) p[i - 1].midi);
+        }
+    return (double) p.back().midi;
+}
+
+/** One YIN estimate over a 20 ms integration window centred (with its lag) on output sample `centre`. */
+double yinAtCentre (const std::vector<float>& v, double sr, double centre, double expectHz)
+{
+    const int win = (int) std::lround (0.02 * sr), tmax = (int) (sr / 70.0);
+    const double lag = sr / expectHz;
+    const size_t s0 = (size_t) std::max (0.0, centre - 0.5 * ((double) win + lag));
+    const auto f = yinTrack (v, sr, s0, s0 + (size_t) (win + tmax + 1), win);
+    return f.empty() ? 0.0 : f.front().hz;
+}
+
+Stereo padded (Stereo s, int extra)
+{
+    s.l.resize (s.l.size() + (size_t) extra, 0.0f);
+    s.r.resize (s.r.size() + (size_t) extra, 0.0f);
+    return s;
+}
+
+Stereo graphPlayCurves (const Stereo& in, const std::vector<GraphNote>& notes, const std::vector<DrawnCurve>& curves)
+{
+    GraphSnapshot snap;
+    snap.set (notes, curves);
+    Tune::Params p;
+    p.mode = 1;
+    return graphRun (p, in, &snap, kGBase, true, false);
+}
+
+DrawnCurve flatStroke (std::int64_t from, std::int64_t to, float midi)
+{
+    const StrokePoint pts[2] = { { from, midi }, { to, midi } };
+    return resampleStroke (pts, 2, 48000.0, false);
+}
+} // namespace
+
+TEST_CASE ("Tune draw: a stroke is resampled to the 5 ms grid at 1-cent resolution")
+{
+    const auto pts = irregularStroke();
+    const auto c = resampleStroke (pts.data(), (int) pts.size(), 48000.0, false);
+    REQUIRE (c.stepSamples == 240);
+    REQUIRE (c.start == kDrawBase);
+    REQUIRE (c.midi.size() == 21);
+    for (size_t i = 0; i < c.midi.size(); ++i)
+    {
+        const float v = c.midi[i];
+        REQUIRE (std::abs (v * 100 - std::round (v * 100)) < 1e-4);
+        REQUIRE (std::fabs ((double) v - polyAt (pts, c.start + (std::int64_t) i * 240)) < 0.01 + 1e-6);
+    }
+    REQUIRE (resampleStroke (pts.data(), (int) pts.size(), 44100.0, false).stepSamples == 221); // round (0.005 * 44100)
+    REQUIRE (resampleStroke (pts.data(), (int) pts.size(), 96000.0, false).stepSamples == 480);
+
+    // a point earlier in time than the last one overwrites the grid values it covers and never adds grid points
+    auto back = pts;
+    back.insert (back.begin() + 5, { kDrawBase + 2600, 60.5f }); // after (3100, 61.62), before (4100, 61.1)
+    const auto b = resampleStroke (back.data(), (int) back.size(), 48000.0, false);
+    REQUIRE (b.midi.size() == c.midi.size());
+    REQUIRE (b.start == c.start);
+    for (size_t i = 0; i < b.midi.size(); ++i)
+    {
+        const std::int64_t h = b.start + (std::int64_t) i * 240;
+        if (h < 2600) REQUIRE (b.midi[i] == c.midi[i]); // before the back-tracking point: untouched
+        else if (h <= 4100)
+        {
+            const double want = 60.5 + (61.1 - 60.5) * (double) (h - 2600) / 1500.0; // the line from the back-tracking point to the next one
+            REQUIRE (std::fabs ((double) b.midi[i] - want) < 0.01 + 1e-6);
+        }
+    }
+    bool differs = false;
+    for (size_t i = 0; i < b.midi.size(); ++i) differs |= std::fabs (b.midi[i] - c.midi[i]) > 0.05f;
+    REQUIRE (differs);
+}
+
+TEST_CASE ("Tune draw: SNAP rounds to whole semitones and Shift inverts it")
+{
+    const auto pts = irregularStroke();
+    const auto snapped = resampleStroke (pts.data(), (int) pts.size(), 48000.0, true);
+    REQUIRE (snapped.midi.size() == 21);
+    for (float v : snapped.midi) REQUIRE ((v == 60.0f || v == 61.0f || v == 62.0f));
+    bool all60 = true, any62 = false;
+    for (float v : snapped.midi) { all60 &= v == 60.0f; any62 |= v == 62.0f; }
+    REQUIRE_FALSE (all60);
+    REQUIRE (any62);
+    // SNAP on + Shift = SNAP off: the caller passes snapSemitone = false and gets test 1's values
+    const auto free1 = resampleStroke (pts.data(), (int) pts.size(), 48000.0, false);
+    bool nonWhole = false;
+    for (float v : free1.midi) nonWhole |= std::fabs (v - std::round (v)) > 0.05f;
+    REQUIRE (nonWhole);
+}
+
+TEST_CASE ("Tune draw: the curve model follows the drawn line, wins over note blocks and falls back outside the span")
+{
+    const StrokePoint ramp[2] = { { kDrawBase + 24000, 60.0f }, { kDrawBase + 72000, 72.0f } };
+    const auto c = resampleStroke (ramp, 2, 48000.0, false);
+    std::vector<GraphNote> notes { { kDrawBase, kDrawBase + 100000, 60.0f, 63.0f, 25.0f, 1.0f } };
+    GraphSnapshot snap;
+    snap.set (notes, { c });
+    for (int k = 0; k < 10; ++k)
+    {
+        const std::int64_t h = kDrawBase + 24000 + (std::int64_t) std::llround ((k + 0.5) * 4800.0);
+        REQUIRE (std::fabs (snap.targetMidiAt (h, 50.0f) - (60.0f + 1.2f * (float) (k + 0.5))) < 0.0001f); // 0.01 cent
+    }
+    REQUIRE (snap.targetMidiAt (kDrawBase + 5000, 50.0f) == 63.0f);     // outside the span: the block applies
+    REQUIRE (snap.targetMidiAt (kDrawBase + 90000, 50.0f) == 63.0f);
+    REQUIRE (snap.targetMidiAt (kDrawBase + 200000, 50.0f) == 50.0f);   // outside both: the sung pitch
+}
+
+TEST_CASE ("Tune draw: a drawn ramp from C4 to C5 over 1 s plays within 10 cents of the drawn pitch at 10 points")
+{
+    const double sr = 48000.0;
+    const auto in = vowel (96000, 261.63f, sr);
+    const StrokePoint ramp[2] = { { kGBase + 24000, 60.0f }, { kGBase + 72000, 72.0f } };
+    const auto curve = resampleStroke (ramp, 2, sr, false);
+    const auto out = graphPlayCurves (in, {}, { curve });
+    const size_t lat = (size_t) VoiceCore::latencyFor (sr);
+    double worst = 0.0;
+    for (int k = 0; k < 10; ++k)
+    {
+        const double tk = 24000.0 + (k + 0.5) * 4800.0;
+        const double wantMidi = 60.0 + 1.2 * (k + 0.5), wantHz = midiHzG (wantMidi);
+        const double hz = yinAtCentre (out.l, sr, tk + (double) lat, wantHz);
+        const double err = hz > 0.0 ? centsOf (hz, wantHz) : 1.0e9;
+        INFO ("k " << k << " want " << wantHz << " Hz, got " << hz << " Hz, error " << err << " cents");
+        worst = std::max (worst, std::fabs (err));
+        REQUIRE (std::fabs (err) < 10.0);
+    }
+    WARN ("Tune draw ramp: worst error " << worst << " cents (bound 10)");
+}
+
+TEST_CASE ("Tune draw: outside every drawn span the Task 9 results are unchanged")
+{
+    const double sr = 48000.0;
+    const auto in = threeNotes();
+    auto notes = trackTake (in);
+    REQUIRE (notes.size() == 3);
+    notes[1].targetMidi += 1.0f;
+    const auto longIn = padded (in, 48000);
+    const auto plain = graphPlayCurves (longIn, notes, {});
+    const auto withStroke = graphPlayCurves (longIn, notes, { flatStroke (kGBase + at (3.3), kGBase + at (3.6), 65.0f) }); // after note 3
+    float diff = 0.0f;
+    for (size_t i = 0; i < at (3.0); ++i) diff = std::max (diff, std::fabs (plain.l[i] - withStroke.l[i]));
+    REQUIRE (diff < 1.0e-6f);
+    // the Task 9 numbers hold with the stroke present
+    const size_t lat = (size_t) VoiceCore::latencyFor (sr);
+    const size_t s1 = (size_t) (notes[1].start - kGBase), e1 = (size_t) (notes[1].end - kGBase);
+    const auto st = centsStat (withStroke.l, sr, s1 + at (0.35) + lat, e1 - at (0.1) + lat, midiHzG (61));
+    REQUIRE (st.n > 10);
+    REQUIRE (std::fabs (st.mean) < 3.0);
+    REQUIRE (worstVsDelayed (withStroke, longIn, at (0.3), s1 - at (0.1), lat) < 1.0e-6f);
+    REQUIRE (worstVsDelayed (withStroke, longIn, e1 + at (0.55), at (2.9), lat) < 1.0e-6f);
+}
+
+TEST_CASE ("Tune draw: a stroke over a note block wins inside its span and erasing it restores the block")
+{
+    const double sr = 48000.0;
+    const auto in = threeNotes();
+    auto notes = trackTake (in);
+    REQUIRE (notes.size() == 3);
+    notes[1].targetMidi += 1.0f; // note 2: block at +1 st (MIDI 61)
+    const size_t lat = (size_t) VoiceCore::latencyFor (sr);
+    const std::int64_t s1 = notes[1].start - kGBase, e1 = notes[1].end - kGBase;
+    const std::int64_t a = kGBase + s1 + (std::int64_t) at (0.45), b = kGBase + s1 + (std::int64_t) at (0.65);
+    std::vector<DrawnCurve> curves;
+    REQUIRE (applyStroke (curves, flatStroke (a, b, 62.0f)));
+    const auto out = graphPlayCurves (in, notes, curves);
+    const auto mid = centsStat (out.l, sr, (size_t) s1 + at (0.5) + lat, (size_t) s1 + at (0.65) + lat, midiHzG (62));    // the stroke: +2 st
+    const auto before = centsStat (out.l, sr, (size_t) s1 + at (0.3) + lat, (size_t) s1 + at (0.45) + lat, midiHzG (61)); // the block before it
+    const auto after = centsStat (out.l, sr, (size_t) s1 + at (0.8) + lat, (size_t) e1 - at (0.02) + lat, midiHzG (61));  // the block after it
+    INFO ("note 2: stroke mean " << mid.mean << " (n " << mid.n << "), block before " << before.mean << " (n " << before.n << "), after " << after.mean << " (n " << after.n << ")");
+    REQUIRE (mid.n >= 2);
+    REQUIRE (std::fabs (mid.mean) < 10.0);
+    REQUIRE (before.n >= 2);
+    REQUIRE (std::fabs (before.mean) < 3.0);
+    REQUIRE (after.n >= 2);
+    REQUIRE (std::fabs (after.mean) < 3.0);
+    // ERASE over the span: the curve list is empty again and the render equals the no-stroke render
+    eraseRange (curves, a - 1000, b + 1000);
+    REQUIRE (curves.empty());
+    const auto restored = graphPlayCurves (in, notes, curves), plain = graphPlayCurves (in, notes, {});
+    float diff = 0.0f;
+    for (size_t i = 0; i < plain.l.size(); ++i) diff = std::max (diff, std::fabs (plain.l[i] - restored.l[i]));
+    REQUIRE (diff < 1.0e-6f);
+}
+
+TEST_CASE ("Tune draw: applyStroke lets the later stroke win and eraseRange splits curves")
+{
+    std::vector<DrawnCurve> curves;
+    REQUIRE (applyStroke (curves, flatStroke (1000, 5000, 60.0f)));
+    REQUIRE (applyStroke (curves, flatStroke (3000, 7000, 64.0f))); // overlaps the tail of the first
+    REQUIRE (curves.size() >= 2);
+    GraphSnapshot snap;
+    snap.set ({}, curves);
+    REQUIRE (snap.targetMidiAt (2000, 0.0f) == 60.0f);
+    REQUIRE (snap.targetMidiAt (4000, 0.0f) == 64.0f); // later wins where the spans overlap
+    REQUIRE (snap.targetMidiAt (6500, 0.0f) == 64.0f);
+    for (size_t i = 1; i < curves.size(); ++i) REQUIRE (curves[i].start > curves[i - 1].end()); // non-overlapping after the merge
+    eraseRange (curves, 2000, 4000);
+    snap.set ({}, curves);
+    REQUIRE (snap.targetMidiAt (1500, 0.0f) == 60.0f);
+    REQUIRE (snap.targetMidiAt (3000, 7.0f) == 7.0f);   // erased: back to the sung pitch
+    REQUIRE (snap.targetMidiAt (6500, 0.0f) == 64.0f);
+}
+
+TEST_CASE ("Tune draw: entering and leaving a drawn span glides without clicks")
+{
+    const double sr = 48000.0;
+    const auto in = threeNotes();
+    auto notes = trackTake (in);
+    REQUIRE (notes.size() == 3);
+    const size_t lat = (size_t) VoiceCore::latencyFor (sr);
+    const std::int64_t s1 = notes[1].start - kGBase;
+    const std::int64_t a = kGBase + s1 + (std::int64_t) at (0.4), b = kGBase + s1 + (std::int64_t) at (0.7);
+    const auto out = graphPlayCurves (in, notes, { flatStroke (a, b, 62.0f) });
+    const auto mid = centsStat (out.l, sr, (size_t) s1 + at (0.5) + lat, (size_t) s1 + at (0.7) + lat, midiHzG (62));
+    const float stepIn = maxStep (in.l), stepOut = maxStep (out.l);
+    INFO ("max step in " << stepIn << " out " << stepOut << "; inside the stroke " << mid.mean << " cents re +2 st");
+    REQUIRE (mid.n >= 2); // the stroke is really played (+2 st over the sung note)
+    REQUIRE (std::fabs (mid.mean) < 10.0);
+    REQUIRE (stepOut < 1.5f * stepIn + 0.005f);
+    REQUIRE (peak (out.l) < 1.0f);
+    REQUIRE (allFinite (out));
+}
+
+TEST_CASE ("Tune draw: curve text v2 round-trips bit-exactly, v1 text still loads and a 44.1 kHz graph rescales")
+{
+    std::vector<GraphNote> notes { { 1000, 5000, 60.25f, 61.0f, 20.0f, 0.5f }, { 6000, 9000, 62.0f, 62.0f, 25.0f, 1.0f } };
+    const auto pts = irregularStroke();
+    std::vector<DrawnCurve> curves;
+    REQUIRE (applyStroke (curves, resampleStroke (pts.data(), (int) pts.size(), 48000.0, false)));
+    REQUIRE (applyStroke (curves, flatStroke (kDrawBase + 100000, kDrawBase + 110000, 55.37f)));
+    const std::string text = serialise (notes, curves, 48000.0);
+    std::vector<GraphNote> n2;
+    std::vector<DrawnCurve> c2;
+    double sr2 = 0.0;
+    REQUIRE (parse (text, n2, c2, sr2));
+    REQUIRE (sr2 == 48000.0);
+    REQUIRE (n2.size() == 2);
+    REQUIRE (c2.size() == curves.size());
+    for (size_t i = 0; i < curves.size(); ++i)
+    {
+        REQUIRE (c2[i].start == curves[i].start);
+        REQUIRE (c2[i].stepSamples == curves[i].stepSamples);
+        REQUIRE (c2[i].midi.size() == curves[i].midi.size());
+        for (size_t k = 0; k < curves[i].midi.size(); ++k) REQUIRE (std::memcmp (&c2[i].midi[k], &curves[i].midi[k], 4) == 0);
+    }
+    // a v1 text (notes only) parses to the same notes and no curves, by both parsers
+    const std::string v1 = serialise (notes, 48000.0);
+    REQUIRE (v1.rfind ("PTG1", 0) == 0);
+    std::vector<GraphNote> n3;
+    std::vector<DrawnCurve> c3 { DrawnCurve {} };
+    double sr3 = 0.0;
+    REQUIRE (parse (v1, n3, c3, sr3));
+    REQUIRE (c3.empty());
+    REQUIRE (n3.size() == 2);
+    REQUIRE (n3[0].targetMidi == 61.0f);
+    // malformed v2 is refused
+    REQUIRE_FALSE (parse (text.substr (0, text.size() / 2), n3, c3, sr3));
+    REQUIRE (c3.empty());
+    // 44.1 kHz -> 48 kHz: the start is within 1 sample and the grid is the 5 ms grid of the new rate
+    const auto at441 = resampleStroke (pts.data(), (int) pts.size(), 44100.0, false);
+    std::vector<DrawnCurve> v441 { at441 };
+    rescale (v441, 44100.0, 48000.0);
+    REQUIRE (v441.size() == 1);
+    REQUIRE (std::llabs (v441[0].start - (std::int64_t) std::llround ((double) at441.start * 48000.0 / 44100.0)) <= 1);
+    REQUIRE (v441[0].stepSamples == 240);
+    const double endOld = (double) at441.end() * 48000.0 / 44100.0;
+    REQUIRE (std::fabs ((double) v441[0].end() - endOld) <= 240.0); // the span ends within one grid step
+    REQUIRE (std::fabs (v441[0].midi.front() - at441.midi.front()) < 0.0101f);
+}
+
+TEST_CASE ("Tune draw: the curve buffer is capped at 2^18 points")
+{
+    REQUIRE (GraphSnapshot::kMaxCurvePoints == (1 << 18));
+    std::vector<DrawnCurve> curves;
+    DrawnCurve big;
+    big.start = 0;
+    big.stepSamples = 240;
+    big.midi.assign ((size_t) GraphSnapshot::kMaxCurvePoints - 100, 60.0f);
+    REQUIRE (applyStroke (curves, big));
+    DrawnCurve more;
+    more.start = 240LL * 1000000;
+    more.stepSamples = 240;
+    more.midi.assign (200, 61.0f);
+    REQUIRE_FALSE (applyStroke (curves, more)); // would pass the cap: refused, nothing changes
+    REQUIRE (curves.size() == 1);
+    // the editor counts refused strokes and keeps its list
+    GraphEditor ed;
+    ed.load ({}, curves);
+    REQUIRE_FALSE (ed.addStroke (more));
+    REQUIRE (ed.refusedStrokes() == 1);
+    REQUIRE (ed.curves().size() == 1);
+    REQUIRE_FALSE (ed.canUndo()); // a refused stroke makes no undo step
+    DrawnCurve small;
+    small.start = 240LL * 1000000;
+    small.stepSamples = 240;
+    small.midi.assign (50, 61.0f);
+    REQUIRE (ed.addStroke (small));
+    REQUIRE (ed.curves().size() == 2);
+    // a snapshot that is handed too much keeps whole curves up to the cap
+    GraphSnapshot snap;
+    snap.set ({}, { big, more });
+    REQUIRE (snap.curvePoints() == (int) big.midi.size());
+}
+
+TEST_CASE ("Tune draw: GraphEditor strokes, erase, undo and redo share the 32-step stack with block edits")
+{
+    std::vector<GraphNote> v { { 1000, 5000, 60.0f, 60.0f, 25.0f, 1.0f } };
+    GraphEditor ed;
+    ed.load (v, {});
+    REQUIRE (ed.addStroke (flatStroke (10000, 12000, 61.0f)));
+    REQUIRE (ed.addStroke (flatStroke (20000, 22000, 62.0f)));
+    REQUIRE (ed.addStroke (flatStroke (30000, 32000, 63.0f)));
+    REQUIRE (ed.curves().size() == 3);
+    REQUIRE (ed.undo());
+    REQUIRE (ed.undo());
+    REQUIRE (ed.curves().size() == 1);
+    REQUIRE (ed.redo());
+    REQUIRE (ed.curves().size() == 2);
+    REQUIRE (ed.addStroke (flatStroke (40000, 42000, 64.0f))); // a new edit clears redo
+    REQUIRE_FALSE (ed.canRedo());
+    REQUIRE (ed.curves().size() == 3);
+    REQUIRE (ed.eraseCurves (19000, 23000));
+    REQUIRE (ed.curves().size() == 2);
+    REQUIRE_FALSE (ed.eraseCurves (500000, 600000)); // nothing there: no step
+    REQUIRE (ed.undo());
+    REQUIRE (ed.curves().size() == 3);
+    // 33 mixed edits then 32 undos: the state after edit 1
+    GraphEditor e2;
+    e2.load (v, {});
+    std::vector<GraphNote> n1;
+    std::vector<DrawnCurve> c1;
+    for (int k = 1; k <= 33; ++k)
+    {
+        if (k % 2 == 0) { e2.beginEdit(); e2.setTarget (0, 40.0f + (float) k); }
+        else REQUIRE (e2.addStroke (flatStroke (10000 + 3000LL * k, 11000 + 3000LL * k, 50.0f + (float) k)));
+        if (k == 1) { n1 = e2.notes(); c1 = e2.curves(); }
+    }
+    for (int k = 0; k < 32; ++k) REQUIRE (e2.undo());
+    REQUIRE_FALSE (e2.undo());
+    REQUIRE (e2.notes()[0].targetMidi == n1[0].targetMidi);
+    REQUIRE (e2.curves().size() == c1.size());
+    REQUIRE (e2.curves()[0].midi == c1[0].midi);
+}

@@ -84,6 +84,27 @@ int main (int argc, char** argv)
         juce::FileOutputStream os (out.getChildFile ("9-tune-graph.png"));
         os.setPosition (0); os.truncate();
         juce::PNGImageFormat().writeImageToStream (img, os);
+
+        // the same take with freehand curves over the blocks (Task 10): a ramp over the first three blocks and a wavy line over the next two
+        std::vector<ptfx::DrawnCurve> curves;
+        const ptfx::StrokePoint ramp[] = { { base + 7200, 61.0f }, { base + 40000, 62.5f }, { base + 70000, 66.5f } };
+        ptfx::applyStroke (curves, ptfx::resampleStroke (ramp, 3, 48000.0, false));
+        std::vector<ptfx::StrokePoint> wave;
+        for (int i = 0; i <= 40; ++i) wave.push_back ({ base + 81600 + 1440LL * i, 68.0f + 1.2f * std::sin (0.45f * (float) i) });
+        ptfx::applyStroke (curves, ptfx::resampleStroke (wave.data(), (int) wave.size(), 48000.0, false));
+        proc.setGraph (notes, curves);
+        std::unique_ptr<juce::AudioProcessorEditor> ed2 (proc.createEditor());
+        ed2->setSize (1000, 600);
+        pick = [&] (juce::Component& c)
+        {
+            if (auto* v = dynamic_cast<ptfx::ui::TuneGraphView*> (&c)) { v->select (3); v->fitToNotes(); v->setTool (ptfx::ui::TuneGraphView::Tool::draw); }
+            for (auto* ch : c.getChildren()) pick (*ch);
+        };
+        pick (*ed2);
+        auto img2 = ed2->createComponentSnapshot (ed2->getLocalBounds(), true, 2.0f);
+        juce::FileOutputStream os2 (out.getChildFile ("9-tune-draw.png"));
+        os2.setPosition (0); os2.truncate();
+        juce::PNGImageFormat().writeImageToStream (img2, os2);
     }
     return 0;
 }

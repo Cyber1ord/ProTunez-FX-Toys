@@ -74,9 +74,17 @@ public:
     bool isGraphTracking() const { return graphTracking; }
     /** The graph's notes (host samples at the session rate once prepareToPlay has run). */
     std::vector<ptfx::GraphNote> getGraphNotes() const { return graphNotes; }
-    /** Replaces the graph: at most 4096 notes are kept (the rest are counted and a message is set), and the text goes into the session state. */
+    /** Replaces the notes and keeps the drawn curves: at most 4096 notes are kept (the rest are counted and a message is set), and the text goes into the session state. */
     void setGraphNotes (std::vector<ptfx::GraphNote> notes);
     int graphNotesDropped() const { return graphDropped; }
+    /** The freehand pitch curves (Task 10), host samples at the session rate. */
+    std::vector<ptfx::DrawnCurve> getGraphCurves() const { return graphCurves; }
+    /** Replaces notes and curves together (what the Graph screen commits). Curves are kept whole, in order, while they fit in 2^18 points; the
+        points of the rest are counted and a message is set. */
+    void setGraph (std::vector<ptfx::GraphNote> notes, std::vector<ptfx::DrawnCurve> curves);
+    int graphCurvePointsDropped() const { return graphCurveDropped; }
+    /** Sets the Graph screen's warning line (the screen reports a refused stroke here). */
+    void setGraphMessage (const juce::String& m) { graphMessage = m; }
     /** Capture hops lost because the 2^18-hop ring or the capture list overflowed. */
     int graphCaptureDropped() const { return (int) (tune.pitchLog().dropped() + captureLost); }
     /** True in the standalone app, which has no host timeline: Graph is off and Auto processing is used. */
@@ -136,6 +144,8 @@ private:
     ptfx::SnapshotHandover graphHandover;
     std::atomic<std::uint64_t> graphVer { 0 };
     std::vector<ptfx::GraphNote> graphNotes;
+    std::vector<ptfx::DrawnCurve> graphCurves;
+    int graphCurveDropped = 0;
     double graphSr = 0.0;
     int graphDropped = 0;
     juce::String graphMessage;

@@ -22,14 +22,21 @@ juce::String noteLabel (float midi)
 TuneGraphView::TuneGraphView (ProTunezFXToysProcessor& p) : proc (p)
 {
     const auto accentCol = accent (EffectId::tune);
-    for (auto* b : { &trackBtn, &splitBtn, &joinBtn, &snapBtn, &undoBtn, &redoBtn, &fitBtn })
+    for (auto* b : { &trackBtn, &splitBtn, &drawBtn, &eraseBtn, &snapDrawBtn, &joinBtn, &snapBtn, &undoBtn, &redoBtn, &fitBtn })
     {
         addAndMakeVisible (*b);
         b->setColour (juce::TextButton::buttonOnColourId, accentCol);
     }
     splitBtn.setClickingTogglesState (true);
+    for (auto* b : { &drawBtn, &eraseBtn, &snapDrawBtn }) b->setClickingTogglesState (true);
+    drawBtn.setTooltip ("Draw the pitch curve freehand");
+    eraseBtn.setTooltip ("Erase drawn curve");
+    snapDrawBtn.setTooltip ("Round drawn pitch to whole semitones (Shift while drawing inverts)");
+    drawBtn.onClick = [this] { setTool (drawBtn.getToggleState() ? Tool::draw : Tool::select); };
+    eraseBtn.onClick = [this] { setTool (eraseBtn.getToggleState() ? Tool::erase : Tool::select); };
+    snapDrawBtn.onClick = [this] { snapOn = snapDrawBtn.getToggleState(); };
     trackBtn.onClick = [this] { toggleTracking(); };
-    splitBtn.onClick = [this] { splitMode = splitBtn.getToggleState(); };
+    splitBtn.onClick = [this] { splitMode = splitBtn.getToggleState(); if (splitMode) setTool (Tool::select); };
     joinBtn.onClick = [this] { joinSelected(); };
     snapBtn.onClick = [this] { snapAll(); };
     undoBtn.onClick = [this] { undo(); };
@@ -77,7 +84,7 @@ juce::String TuneGraphView::message() const
 
 void TuneGraphView::reloadFromPlugin()
 {
-    editor.load (proc.getGraphNotes());
+    editor.load (proc.getGraphNotes(), proc.getGraphCurves());
     seenVersion = proc.graphVersion();
     sel = -1;
     fitToNotes();
@@ -86,7 +93,7 @@ void TuneGraphView::reloadFromPlugin()
 
 void TuneGraphView::commit()
 {
-    proc.setGraphNotes (editor.notes());
+    proc.setGraph (editor.notes(), editor.curves());
     seenVersion = proc.graphVersion();
 }
 
@@ -96,6 +103,31 @@ void TuneGraphView::select (int i)
     updateSliders();
     repaint();
 }
+
+void TuneGraphView::setTool (Tool t)
+{
+    currentTool = t;
+    if (t != Tool::select) { splitMode = false; splitBtn.setToggleState (false, juce::dontSendNotification); }
+    drawBtn.setToggleState (t == Tool::draw, juce::dontSendNotification);
+    eraseBtn.setToggleState (t == Tool::erase, juce::dontSendNotification);
+    stroke.clear();
+    repaint();
+}
+
+void TuneGraphView::setSplitMode (bool on)
+{
+    if (on) setTool (Tool::select);
+    splitMode = on;
+    splitBtn.setToggleState (on, juce::dontSendNotification);
+}
+
+void TuneGraphView::setSnap (bool b)
+{
+    snapOn = b;
+    snapDrawBtn.setToggleState (b, juce::dontSendNotification);
+}
+
+float TuneGraphView::midiAtY (float y) const { return lowMidi + (plot().getBottom() - y) / pixelsPerSemitone(); }
 
 void TuneGraphView::updateSliders()
 {
@@ -139,6 +171,20 @@ int TuneGraphView::hit (juce::Point<float> pt) const
 void TuneGraphView::fitToNotes()
 {
     const auto& v = editor.notes();
+    if (v.empty() && ! editor.curves().empty())
+    {
+        std::int64_t a = editor.curves().front().start, b = editor.curves().back().end();
+        float lo = 127.0f, hi = 0.0f;
+        for (const auto& c : editor.curves())
+            for (float m : c.midi) { lo = std::min (lo, m); hi = std::max (hi, m); }
+        const double pad = std::max (2000.0, 0.03 * (double) (b - a));
+        viewStart = a - (std::int64_t) pad;
+        viewSamples = (double) (b - a) + 2.0 * pad;
+        const float span = std::max (14.0f, hi - lo + 6.0f), mid = 0.5f * (hi + lo);
+        lowMidi = mid - 0.5f * span;
+        highMidi = mid + 0.5f * span;
+        return;
+    }
     if (v.empty())
     {
         viewStart = 0;
@@ -244,9 +290,9 @@ void TuneGraphView::timerCallback()
 void TuneGraphView::resized()
 {
     int x = 4;
-    for (auto* b : { &trackBtn, &splitBtn, &joinBtn, &snapBtn, &undoBtn, &redoBtn, &fitBtn })
+    for (auto* b : { &trackBtn, &splitBtn, &drawBtn, &eraseBtn, &snapDrawBtn, &joinBtn, &snapBtn, &undoBtn, &redoBtn, &fitBtn })
     {
-        const int w = b == &snapBtn ? 64 : (b == &trackBtn ? 56 : 46);
+        const int w = b == &snapBtn ? 64 : (b == &trackBtn || b == &eraseBtn ? 56 : 46);
         b->setBounds (x, 3, w, 24);
         x += w + 4;
     }
@@ -313,6 +359,48 @@ void TuneGraphView::paint (juce::Graphics& g)
             g.drawText (noteLabel (n.targetMidi), r.toNearestInt(), juce::Justification::centred);
         }
     }
+    // drawn curves (they override the blocks inside their span), the stroke being drawn and the range being erased
+    {
+        const double hostL = (double) viewStart, hostR = (double) viewStart + viewSamples;
+        for (const auto& cv : editor.curves())
+        {
+            if ((double) cv.end() < hostL || (double) cv.start > hostR) continue;
+            const std::int64_t n = (std::int64_t) cv.midi.size();
+            std::int64_t i0 = std::max<std::int64_t> (0, (std::int64_t) ((hostL - (double) cv.start) / cv.stepSamples) - 1);
+            std::int64_t i1 = std::min<std::int64_t> (n - 1, (std::int64_t) ((hostR - (double) cv.start) / cv.stepSamples) + 1);
+            const double perPx = viewSamples / (double) std::max (1.0f, pl.getWidth());
+            const std::int64_t stride = std::max<std::int64_t> (1, (std::int64_t) (perPx / cv.stepSamples));
+            juce::Path path;
+            bool started = false;
+            for (std::int64_t i = i0; i <= i1; i += stride)
+            {
+                const float x = xOfHost (cv.start + i * cv.stepSamples), y = yOfMidi (cv.midi[(size_t) i]);
+                if (! started) { path.startNewSubPath (x, y); started = true; }
+                else path.lineTo (x, y);
+            }
+            g.setColour (juce::Colours::white.withAlpha (0.9f));
+            g.strokePath (path, juce::PathStrokeType (3.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+            g.setColour (c.brighter (0.2f));
+            g.strokePath (path, juce::PathStrokeType (1.6f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        }
+        if (stroke.size() > 1)
+        {
+            juce::Path path;
+            for (size_t i = 0; i < stroke.size(); ++i)
+            {
+                const float x = xOfHost (stroke[i].host), y = yOfMidi (stroke[i].midi);
+                if (i == 0) path.startNewSubPath (x, y); else path.lineTo (x, y);
+            }
+            g.setColour (juce::Colours::white.withAlpha (0.8f));
+            g.strokePath (path, juce::PathStrokeType (2.0f));
+        }
+        if (currentTool == Tool::erase && eraseA != eraseB)
+        {
+            const float xa = xOfHost (std::min (eraseA, eraseB)), xb = xOfHost (std::max (eraseA, eraseB));
+            g.setColour (col::brand.withAlpha (0.25f));
+            g.fillRect (xa, pl.getY(), xb - xa, pl.getHeight());
+        }
+    }
     g.restoreState();
     // pitch labels
     g.setColour (col::dim);
@@ -323,11 +411,11 @@ void TuneGraphView::paint (juce::Graphics& g)
     for (double t = std::ceil ((double) viewStart / sr / step) * step; t * sr < (double) viewStart + viewSamples; t += step)
         g.drawText (juce::String (t, step < 1.0 ? 2 : 0) + " s", (int) xOfHost ((std::int64_t) std::llround (t * sr)) + 2, (int) pl.getBottom() + 3, 60, 11, juce::Justification::centredLeft);
 
-    if (editor.notes().empty() && graphEnabled())
+    if (editor.notes().empty() && editor.curves().empty() && graphEnabled())
     {
         g.setColour (col::text.withAlpha (0.8f));
         g.setFont (font (13.0f));
-        g.drawFittedText (u8 ("No notes yet. Press TRACK, play the host over the vocal, then STOP.\nDrag a block to retune it  \xc2\xb7  double-click to split  \xc2\xb7  JOIN, SNAP ALL, UNDO."),
+        g.drawFittedText (u8 ("No notes yet. Press TRACK, play the host over the vocal, then STOP.\nDrag a block to retune it  \xc2\xb7  double-click to split  \xc2\xb7  JOIN, SNAP ALL, UNDO  \xc2\xb7  or DRAW the pitch curve by hand."),
                           pl.toNearestInt().reduced (20), juce::Justification::centred, 3);
     }
     const auto msg = message();
@@ -347,6 +435,17 @@ void TuneGraphView::mouseDown (const juce::MouseEvent& e)
     dragIndex = -1;
     dragged = false;
     if (! graphEnabled()) return;
+    if (currentTool == Tool::draw)
+    {
+        stroke.clear();
+        stroke.push_back ({ std::max<std::int64_t> (0, hostAtX (e.position.x)), midiAtY (e.position.y) });
+        return;
+    }
+    if (currentTool == Tool::erase)
+    {
+        eraseA = eraseB = hostAtX (e.position.x);
+        return;
+    }
     const int i = hit (e.position);
     select (i);
     if (i < 0) return;
@@ -357,6 +456,21 @@ void TuneGraphView::mouseDown (const juce::MouseEvent& e)
 
 void TuneGraphView::mouseDrag (const juce::MouseEvent& e)
 {
+    if (currentTool == Tool::draw)
+    {
+        if (! stroke.empty())
+        {
+            stroke.push_back ({ std::max<std::int64_t> (0, hostAtX (e.position.x)), midiAtY (e.position.y) });
+            repaint();
+        }
+        return;
+    }
+    if (currentTool == Tool::erase)
+    {
+        eraseB = hostAtX (e.position.x);
+        repaint();
+        return;
+    }
     if (dragIndex < 0 || dragIndex >= (int) editor.notes().size()) return;
     const float semis = -(e.position.y - e.mouseDownPosition.y) / std::max (1.0f, pixelsPerSemitone());
     const float wanted = e.mods.isShiftDown() ? dragStartTarget + semis : dragStartTarget + std::round (semis); // Shift: cents; else whole semitones
@@ -369,8 +483,35 @@ void TuneGraphView::mouseDrag (const juce::MouseEvent& e)
     repaint();
 }
 
-void TuneGraphView::mouseUp (const juce::MouseEvent&)
+void TuneGraphView::mouseUp (const juce::MouseEvent& e)
 {
+    if (currentTool == Tool::draw)
+    {
+        if (stroke.size() > 1 && graphEnabled())
+        {
+            const bool snapNow = snapOn != e.mods.isShiftDown(); // Shift inverts SNAP
+            const auto c = resampleStroke (stroke.data(), (int) stroke.size(), std::max (1.0, proc.getSessionRate()), snapNow);
+            const int before = editor.refusedStrokes();
+            if (editor.addStroke (c)) commit();
+            else if (editor.refusedStrokes() > before)
+                proc.setGraphMessage ("The drawn curve is full (" + juce::String (GraphSnapshot::kMaxCurvePoints) + " points, about 22 minutes). The stroke was not added; erase some curve first.");
+        }
+        stroke.clear();
+        repaint();
+        return;
+    }
+    if (currentTool == Tool::erase)
+    {
+        if (graphEnabled())
+        {
+            std::int64_t a = std::min (eraseA, eraseB), b = std::max (eraseA, eraseB);
+            if (a == b) { const auto pad = hostAtX (e.position.x + 3.0f) - hostAtX (e.position.x); a -= pad; b += pad; } // a click erases a few pixels
+            if (editor.eraseCurves (a, b)) commit();
+        }
+        eraseA = eraseB = 0;
+        repaint();
+        return;
+    }
     if (dragged) commit();
     dragged = false;
     dragIndex = -1;
@@ -379,7 +520,7 @@ void TuneGraphView::mouseUp (const juce::MouseEvent&)
 
 void TuneGraphView::mouseDoubleClick (const juce::MouseEvent& e)
 {
-    if (graphEnabled() && hit (e.position) >= 0) splitAt (hostAtX (e.position.x));
+    if (graphEnabled() && currentTool == Tool::select && hit (e.position) >= 0) splitAt (hostAtX (e.position.x));
 }
 
 void TuneGraphView::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w)

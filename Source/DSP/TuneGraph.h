@@ -1,4 +1,5 @@
-// Tune Graph mode, part 1 (v0.6 Task 8): pitch capture against host time and splitting of the capture into notes. JUCE-free.
+// Tune Graph mode (v0.6 Tasks 8-10): pitch capture against host time, splitting of the capture into notes, and freehand drawn pitch
+// curves. JUCE-free.
 //
 // Methods (all published, nothing taken from a product):
 //  * PitchLog: a single-producer / single-consumer ring of fixed capacity. The audio thread only writes (wait-free, no allocation); the
@@ -7,6 +8,9 @@
 //    tracker's voicing, and a split when the smoothed pitch leaves the running note median by more than 0.6 semitone for 40 ms
 //    (a hysteresis note-change detector, the same idea as the correction's note choice). The split is placed where the track
 //    crosses halfway between the old and the new note. Notes shorter than 60 ms are merged into the touching neighbour closest in pitch.
+//  * Freehand curves (Task 10): the mouse path is resampled onto a fixed 5 ms grid by linear interpolation (the textbook way to turn an
+//    irregularly sampled path into a uniform one), pitch rounded to 1 cent (or to the nearest semitone with SNAP). The audio thread
+//    reads the grid with linear interpolation in cents.
 #pragma once
 #include <algorithm>
 #include <atomic>
@@ -27,6 +31,120 @@ struct PitchPoint { std::int64_t host; float hz; float conf; };
 
 /** A note block on the host timeline. start / end are host samples (end exclusive); target starts equal to detected. */
 struct GraphNote { std::int64_t start, end; float detectedMidi, targetMidi; float speedMs = 25, keepVibrato = 1.0f; };
+
+/** Number of grid points in the curves at most this many are kept (about 22 minutes of drawn curve at 5 ms). */
+constexpr int kMaxCurvePoints = 1 << 18;
+
+/** A freehand pitch curve (Task 10): MIDI values on a fixed grid, `stepSamples` apart from host sample `start`. Spans of different curves
+    in one list never overlap (applyStroke trims). Between grid points the target is linear in cents; the span ends at the last point. */
+struct DrawnCurve
+{
+    std::int64_t start = 0;
+    int stepSamples = 240;
+    std::vector<float> midi;
+    std::int64_t end() const { return start + (std::int64_t) stepSamples * (std::int64_t) (midi.empty() ? 0 : midi.size() - 1); }
+};
+struct StrokePoint { std::int64_t host; float midi; };
+
+inline int curvePointCount (const std::vector<DrawnCurve>& v)
+{
+    std::int64_t n = 0;
+    for (const auto& c : v) n += (std::int64_t) c.midi.size();
+    return (int) std::min<std::int64_t> (n, 1 << 30);
+}
+
+namespace graph_detail
+{
+inline float roundCents (double m) { return (float) (std::round (std::min (127.0, std::max (0.0, m)) * 100.0) / 100.0); }
+inline float roundSemis (double m) { return (float) std::round (std::min (127.0, std::max (0.0, m))); }
+
+/** Cuts the points whose host lies in [from, to] out of `c`; what is left before and after goes to `out`. A curve that has no point
+    in the range is kept whole. */
+inline void cutCurve (const DrawnCurve& c, std::int64_t from, std::int64_t to, std::vector<DrawnCurve>& out)
+{
+    const std::int64_t N = (std::int64_t) c.midi.size(), st = c.stepSamples;
+    if (N == 0 || st <= 0) return;
+    const std::int64_t kL = from <= c.start ? 0 : std::min (N, (from - c.start + st - 1) / st);   // points before `from`
+    const std::int64_t kR = to < c.start ? 0 : std::min (N, (to - c.start) / st + 1);              // points up to and including `to`
+    if (kR <= kL) { out.push_back (c); return; }                                                    // nothing inside the range
+    if (kL > 0)
+    {
+        DrawnCurve l;
+        l.start = c.start;
+        l.stepSamples = c.stepSamples;
+        l.midi.assign (c.midi.begin(), c.midi.begin() + (std::ptrdiff_t) kL);
+        out.push_back (std::move (l));
+    }
+    if (kR < N)
+    {
+        DrawnCurve r;
+        r.start = c.start + kR * st;
+        r.stepSamples = c.stepSamples;
+        r.midi.assign (c.midi.begin() + (std::ptrdiff_t) kR, c.midi.end());
+        out.push_back (std::move (r));
+    }
+}
+} // namespace graph_detail
+
+/** One mouse stroke to a grid curve (message thread). Grid = round (0.005 * sr) samples, from the earliest host in the stroke. Segments
+    are written in the order they were drawn, so a point earlier in time than the last one overwrites the grid values it covers and adds
+    none. Values are linear between mouse points, rounded to 1 cent, or to the nearest whole semitone when `snapSemitone`. */
+inline DrawnCurve resampleStroke (const StrokePoint* p, int n, double sr, bool snapSemitone)
+{
+    using namespace graph_detail;
+    DrawnCurve c;
+    c.stepSamples = std::max (1, (int) std::llround (0.005 * sr));
+    if (p == nullptr || n <= 0) return c;
+    std::int64_t lo = p[0].host, hi = p[0].host;
+    for (int i = 1; i < n; ++i) { lo = std::min (lo, p[i].host); hi = std::max (hi, p[i].host); }
+    const std::int64_t N = (hi - lo) / c.stepSamples + 1;
+    std::vector<double> v ((size_t) N, std::nan (""));
+    const auto put = [&] (std::int64_t k, double x) { v[(size_t) k] = x; };
+    if (n == 1 || hi == lo) put (0, (double) p[n - 1].midi);
+    for (int i = 1; i < n; ++i)
+    {
+        const std::int64_t h0 = p[i - 1].host, h1 = p[i].host;
+        const double m0 = (double) p[i - 1].midi, m1 = (double) p[i].midi;
+        const std::int64_t a = std::min (h0, h1), b = std::max (h0, h1);
+        const std::int64_t k0 = (a - lo + c.stepSamples - 1) / c.stepSamples, k1 = (b - lo) / c.stepSamples;
+        for (std::int64_t k = k0; k <= k1; ++k)
+        {
+            const std::int64_t h = lo + k * c.stepSamples;
+            put (k, h1 == h0 ? m1 : m0 + (m1 - m0) * (double) (h - h0) / (double) (h1 - h0));
+        }
+    }
+    double last = (double) p[0].midi;
+    c.start = lo;
+    c.midi.resize ((size_t) N);
+    for (std::int64_t k = 0; k < N; ++k)
+    {
+        if (! std::isnan (v[(size_t) k])) last = v[(size_t) k];
+        c.midi[(size_t) k] = snapSemitone ? roundSemis (last) : roundCents (last);
+    }
+    return c;
+}
+
+/** Adds a stroke: the later stroke wins where spans overlap (older curves are trimmed). Refused (false, list unchanged) if the list
+    would hold more than `maxPoints` grid points. Message thread. */
+inline bool applyStroke (std::vector<DrawnCurve>& curves, DrawnCurve stroke, int maxPoints = kMaxCurvePoints)
+{
+    if (stroke.midi.empty() || stroke.stepSamples <= 0) return true;
+    std::vector<DrawnCurve> out;
+    for (const auto& c : curves) graph_detail::cutCurve (c, stroke.start, stroke.end(), out);
+    out.push_back (std::move (stroke));
+    std::stable_sort (out.begin(), out.end(), [] (const DrawnCurve& a, const DrawnCurve& b) { return a.start < b.start; });
+    if (curvePointCount (out) > maxPoints) return false;
+    curves = std::move (out);
+    return true;
+}
+
+/** Removes every grid point whose host lies in [from, to]. A range that holds no grid point changes nothing. */
+inline void eraseRange (std::vector<DrawnCurve>& curves, std::int64_t from, std::int64_t to)
+{
+    std::vector<DrawnCurve> out;
+    for (const auto& c : curves) graph_detail::cutCurve (c, from, to, out);
+    curves = std::move (out);
+}
 
 class PitchLog
 {
@@ -274,8 +392,8 @@ inline std::vector<GraphNote> segmentNotes (const PitchPoint* p, int n, double s
     return out;
 }
 
-/** Text form (message thread): "PTG1 <sample rate, double bits> <count>" then one line per note:
-    start end detected target speed keep (integers in decimal, floats as the hex of their IEEE bits). Exact round trip. */
+/** Text form (message thread). Version 1: "PTG1 <sample rate, double bits> <count>" then one line per note: start end detected target speed
+    keep (integers in decimal, floats as the hex of their IEEE bits). Exact round trip. */
 inline std::string serialise (const std::vector<GraphNote>& notes, double sr)
 {
     std::string s;
@@ -294,14 +412,50 @@ inline std::string serialise (const std::vector<GraphNote>& notes, double sr)
     return s;
 }
 
-/** Reads what `serialise` wrote. Returns false (and leaves `out` empty) for anything malformed, truncated or over 4096 notes. */
-inline bool parse (const std::string& text, std::vector<GraphNote>& out, double& sr)
+/** Version 2 (Task 10): "PTG2 <rate bits> <notes> <curves>", the note lines of version 1, then per curve a line "<start> <step> <points>" and a
+    line with the points (hex IEEE bits). Without curves this writes version 1, so a graph without drawing stays readable by older builds. */
+inline std::string serialise (const std::vector<GraphNote>& notes, const std::vector<DrawnCurve>& curves, double sr)
+{
+    if (curves.empty()) return serialise (notes, sr);
+    std::string v1 = serialise (notes, sr);
+    const size_t nl = v1.find ('\n');
+    std::string s;
+    char buf[160];
+    std::uint64_t srb;
+    std::memcpy (&srb, &sr, 8);
+    std::snprintf (buf, sizeof buf, "PTG2 %016llx %zu %zu\n", (unsigned long long) srb, notes.size(), curves.size());
+    s += buf;
+    s.append (v1, nl + 1, std::string::npos);
+    for (const auto& c : curves)
+    {
+        std::snprintf (buf, sizeof buf, "%lld %d %zu\n", (long long) c.start, c.stepSamples, c.midi.size());
+        s += buf;
+        for (size_t i = 0; i < c.midi.size(); ++i)
+        {
+            std::uint32_t u;
+            std::memcpy (&u, &c.midi[i], 4);
+            std::snprintf (buf, sizeof buf, i == 0 ? "%08x" : " %08x", (unsigned) u);
+            s += buf;
+        }
+        s += '\n';
+    }
+    return s;
+}
+
+/** Reads version 1 or 2. Returns false (and leaves `out` and `curves` empty) for anything malformed, truncated, over 4096 notes or over
+    kMaxCurvePoints points, or for curves that are unsorted or overlap. A version 1 text gives no curves. */
+inline bool parse (const std::string& text, std::vector<GraphNote>& out, std::vector<DrawnCurve>& curvesOut, double& sr)
 {
     out.clear();
+    curvesOut.clear();
     std::istringstream in (text);
     std::string magic, srHex;
-    size_t count = 0;
-    if (! (in >> magic >> srHex >> count) || magic != "PTG1" || srHex.size() != 16 || count > 4096) return false;
+    size_t count = 0, nCurves = 0;
+    if (! (in >> magic >> srHex)) return false;
+    const bool v2 = magic == "PTG2";
+    if (! (v2 || magic == "PTG1") || srHex.size() != 16) return false;
+    if (! (in >> count) || count > 4096) return false;
+    if (v2 && (! (in >> nCurves) || nCurves > (size_t) kMaxCurvePoints)) return false;
     char* end = nullptr;
     const std::uint64_t srb = std::strtoull (srHex.c_str(), &end, 16);
     if (end == nullptr || *end != '\0') return false;
@@ -329,11 +483,39 @@ inline bool parse (const std::string& text, std::vector<GraphNote>& out, double&
         g.end = b;
         v.push_back (g);
     }
+    std::vector<DrawnCurve> cv;
+    long long total = 0;
+    for (size_t i = 0; i < nCurves; ++i)
+    {
+        long long st;
+        int step;
+        size_t np;
+        if (! (in >> st >> step >> np) || step <= 0 || step > 1000000 || np == 0 || (total += (long long) np) > kMaxCurvePoints) return false;
+        DrawnCurve c;
+        c.start = st;
+        c.stepSamples = step;
+        c.midi.resize (np);
+        for (size_t k = 0; k < np; ++k)
+        {
+            std::string t;
+            if (! (in >> t) || ! fl (t, c.midi[k])) return false;
+        }
+        if (! cv.empty() && c.start <= cv.back().end()) return false;
+        cv.push_back (std::move (c));
+    }
     std::string extra;
     if (in >> extra) return false;
     out = std::move (v);
+    curvesOut = std::move (cv);
     sr = s;
     return true;
+}
+
+/** Version 1 reader (notes only; a version 2 text is accepted and its curves are dropped). */
+inline bool parse (const std::string& text, std::vector<GraphNote>& out, double& sr)
+{
+    std::vector<DrawnCurve> ignored;
+    return parse (text, out, ignored, sr);
 }
 
 /** Converts host positions from one session rate to another (rounded to the nearest sample). */
@@ -345,6 +527,34 @@ inline void rescale (std::vector<GraphNote>& notes, double fromSr, double toSr)
     {
         n.start = (std::int64_t) std::llround ((double) n.start * k);
         n.end = (std::int64_t) std::llround ((double) n.end * k);
+    }
+}
+
+/** Curves to another session rate: the start moves with the rate and the points are re-gridded onto the 5 ms grid of the new rate by linear
+    interpolation (so the grid stays 5 ms and values stay on the 1-cent grid). The span ends within one new grid step of where it was. */
+inline void rescale (std::vector<DrawnCurve>& curves, double fromSr, double toSr)
+{
+    if (fromSr <= 0.0 || toSr <= 0.0 || fromSr == toSr) return;
+    const double k = toSr / fromSr;
+    const int step = std::max (1, (int) std::llround (0.005 * toSr));
+    for (auto& c : curves)
+    {
+        if (c.midi.empty()) continue;
+        const std::int64_t start = (std::int64_t) std::llround ((double) c.start * k), end = (std::int64_t) std::llround ((double) c.end() * k);
+        DrawnCurve r;
+        r.start = start;
+        r.stepSamples = step;
+        const std::int64_t N = (end - start) / step + 1;
+        r.midi.resize ((size_t) N);
+        const double oldN = (double) (c.midi.size() - 1);
+        for (std::int64_t j = 0; j < N; ++j)
+        {
+            const double pos = c.midi.size() == 1 ? 0.0 : std::min (oldN, ((double) (j * step) / k) / (double) c.stepSamples);
+            const size_t i0 = (size_t) pos, i1 = std::min (i0 + 1, c.midi.size() - 1);
+            const double w = pos - (double) i0;
+            r.midi[(size_t) j] = graph_detail::roundCents ((double) c.midi[i0] + w * ((double) c.midi[i1] - (double) c.midi[i0]));
+        }
+        c = std::move (r);
     }
 }
 
@@ -372,20 +582,35 @@ inline void replaceNotesInRange (std::vector<GraphNote>& notes, const std::vecto
     notes = std::move (merged);
 }
 
+
 /** The read-only note list the audio thread looks targets up in (built on the message thread; Task 9 hands it over). */
 class GraphSnapshot
 {
 public:
     static constexpr int kMaxNotes = 4096;
+    static constexpr int kMaxCurvePoints = ptfx::kMaxCurvePoints;
 
-    /** Sorts by start and keeps the first kMaxNotes. */
-    void set (std::vector<GraphNote> v)
+    /** Sorts notes by start and keeps the first kMaxNotes. Curves are sorted by start and kept whole, in order, while they fit in kMaxCurvePoints. */
+    void set (std::vector<GraphNote> v, std::vector<DrawnCurve> c = {})
     {
         std::stable_sort (v.begin(), v.end(), [] (const GraphNote& a, const GraphNote& b) { return a.start < b.start; });
         if ((int) v.size() > kMaxNotes) v.resize ((size_t) kMaxNotes);
         notes = std::move (v);
+        std::stable_sort (c.begin(), c.end(), [] (const DrawnCurve& a, const DrawnCurve& b) { return a.start < b.start; });
+        curves.clear();
+        points = 0;
+        for (auto& k : c)
+        {
+            if (k.midi.empty() || k.stepSamples <= 0) continue;
+            if (points + (int) k.midi.size() > kMaxCurvePoints) break;
+            if (! curves.empty() && k.start <= curves.back().end()) continue; // overlapping spans are not allowed: the earlier one stays
+            points += (int) k.midi.size();
+            curves.push_back (std::move (k));
+        }
     }
     int size() const { return (int) notes.size(); }
+    int curvePoints() const { return points; }
+    int curveCount() const { return (int) curves.size(); }
     /** The note that contains `host`, or nullptr. Binary search. */
     const GraphNote* noteAt (std::int64_t host) const
     {
@@ -394,15 +619,33 @@ public:
         --it;
         return host < it->end ? &*it : nullptr;
     }
-    /** The edited target (MIDI) at `host`; outside every note the sung pitch is returned (the voice passes unchanged). */
+    /** True and the drawn pitch (MIDI, linear between grid points) when `host` lies inside a drawn curve's span. Binary search; no allocation. */
+    bool curveAt (std::int64_t host, float& midi) const
+    {
+        auto it = std::upper_bound (curves.begin(), curves.end(), host, [] (std::int64_t h, const DrawnCurve& c) { return h < c.start; });
+        if (it == curves.begin()) return false;
+        --it;
+        if (host > it->end()) return false;
+        const std::int64_t rel = host - it->start;
+        const std::int64_t i = rel / it->stepSamples;
+        if (i >= (std::int64_t) it->midi.size() - 1) { midi = it->midi.back(); return true; }
+        const float w = (float) ((double) (rel - i * it->stepSamples) / (double) it->stepSamples);
+        midi = it->midi[(size_t) i] + w * (it->midi[(size_t) i + 1] - it->midi[(size_t) i]);
+        return true;
+    }
+    /** The target (MIDI) at `host`: a drawn curve wins, then the edited note; outside both the sung pitch is returned (the voice passes unchanged). */
     float targetMidiAt (std::int64_t host, float sungMidi) const
     {
+        float m;
+        if (curveAt (host, m)) return m;
         const GraphNote* n = noteAt (host);
         return n != nullptr ? n->targetMidi : sungMidi;
     }
 
 private:
     std::vector<GraphNote> notes;
+    std::vector<DrawnCurve> curves;
+    int points = 0;
 };
 
 /** Graph editing model (Task 9): the note list plus a 32-step undo / redo stack. JUCE-free; the screen drives it and hands the result to the
@@ -413,22 +656,53 @@ class GraphEditor
 public:
     static constexpr int kUndoSteps = 32;
 
-    /** Replaces the list without an undo step and forgets the undo / redo history. */
-    void load (std::vector<GraphNote> v)
+    /** Replaces the notes (and drops all curves) without an undo step and forgets the undo / redo history. */
+    void load (std::vector<GraphNote> v) { load (std::move (v), {}); }
+    /** Replaces notes and curves without an undo step and forgets the undo / redo history. */
+    void load (std::vector<GraphNote> v, std::vector<DrawnCurve> c)
     {
         list = std::move (v);
+        curveList = std::move (c);
         undoStack.clear();
         redoStack.clear();
     }
     const std::vector<GraphNote>& notes() const { return list; }
+    const std::vector<DrawnCurve>& curves() const { return curveList; }
 
-    /** Starts one undoable edit: remembers the current list. */
+    /** One drawn stroke (a resampled curve) = one undoable step. Refused, with no step, when the curves would pass the cap; the refusal is counted. */
+    bool addStroke (DrawnCurve stroke)
+    {
+        if (stroke.midi.empty()) return false;
+        auto next = curveList;
+        if (! applyStroke (next, std::move (stroke)))
+        {
+            ++refused;
+            return false;
+        }
+        beginEdit();
+        curveList = std::move (next);
+        return true;
+    }
+    /** Erases the drawn curve between two host samples (inclusive) = one step; false (no step) when nothing was there. */
+    bool eraseCurves (std::int64_t from, std::int64_t to)
+    {
+        auto next = curveList;
+        eraseRange (next, std::min (from, to), std::max (from, to));
+        if (curvePointCount (next) == curvePointCount (curveList) && next.size() == curveList.size()) return false;
+        beginEdit();
+        curveList = std::move (next);
+        return true;
+    }
+    int refusedStrokes() const { return refused; }
+
+    /** Starts one undoable edit: remembers the current notes and curves. */
     void beginEdit()
     {
-        undoStack.push_back (list);
+        undoStack.push_back ({ list, curveList });
         if ((int) undoStack.size() > kUndoSteps) undoStack.erase (undoStack.begin());
         redoStack.clear();
     }
+
     /** The target in MIDI, rounded to 1 cent and kept in 0..127. No undo step of its own (call beginEdit first). */
     void setTarget (int i, float midi)
     {
@@ -485,16 +759,18 @@ public:
     bool undo()
     {
         if (undoStack.empty()) return false;
-        redoStack.push_back (list);
-        list = std::move (undoStack.back());
+        redoStack.push_back ({ std::move (list), std::move (curveList) });
+        list = std::move (undoStack.back().notes);
+        curveList = std::move (undoStack.back().curves);
         undoStack.pop_back();
         return true;
     }
     bool redo()
     {
         if (redoStack.empty()) return false;
-        undoStack.push_back (list);
-        list = std::move (redoStack.back());
+        undoStack.push_back ({ std::move (list), std::move (curveList) });
+        list = std::move (redoStack.back().notes);
+        curveList = std::move (redoStack.back().curves);
         redoStack.pop_back();
         return true;
     }
@@ -503,8 +779,11 @@ public:
 
 private:
     bool valid (int i) const { return i >= 0 && i < (int) list.size(); }
+    struct State { std::vector<GraphNote> notes; std::vector<DrawnCurve> curves; };
     std::vector<GraphNote> list;
-    std::vector<std::vector<GraphNote>> undoStack, redoStack;
+    std::vector<DrawnCurve> curveList;
+    std::vector<State> undoStack, redoStack;
+    int refused = 0;
 };
 
 /** Hand-over of the note list to the audio thread. The message thread builds a GraphSnapshot and `publish`es it (atomic pointer swap);
@@ -520,10 +799,10 @@ public:
         for (auto& r : retired) delete r.first;
     }
     /** Message thread. Sorts, caps at kMaxNotes, swaps, then frees whatever the audio thread can no longer be holding. */
-    void publish (std::vector<GraphNote> notes)
+    void publish (std::vector<GraphNote> notes, std::vector<DrawnCurve> curves = {})
     {
         auto* fresh = new GraphSnapshot;
-        fresh->set (std::move (notes));
+        fresh->set (std::move (notes), std::move (curves));
         std::lock_guard<std::mutex> lock (retireLock);
         const GraphSnapshot* old = current.exchange (fresh);
         const std::uint64_t gen = published.fetch_add (1) + 1;
@@ -562,3 +841,4 @@ private:
     std::vector<std::pair<const GraphSnapshot*, std::uint64_t>> retired;
 };
 } // namespace ptfx
+

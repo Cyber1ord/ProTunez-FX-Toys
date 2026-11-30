@@ -101,6 +101,7 @@ void ProTunezFXToysProcessor::prepareToPlay (double sampleRate, int samplesPerBl
     if (graphSr > 0.0 && graphSr != sampleRate) // a graph kept at another rate follows the session rate
     {
         ptfx::rescale (graphNotes, graphSr, sampleRate);
+        ptfx::rescale (graphCurves, graphSr, sampleRate);
         graphSr = sampleRate;
         writeGraphToState();
         publishGraph();
@@ -279,31 +280,36 @@ RhythmPattern ProTunezFXToysProcessor::getEchoPattern() const
 // ---- Tune Graph (Task 8)
 void ProTunezFXToysProcessor::writeGraphToState()
 {
-    apvts.state.setProperty ("tuneGraph", graphNotes.empty() ? juce::String() : juce::String (serialise (graphNotes, graphSr)), nullptr);
+    apvts.state.setProperty ("tuneGraph", graphNotes.empty() && graphCurves.empty() ? juce::String() : juce::String (serialise (graphNotes, graphCurves, graphSr)), nullptr);
 }
 
 void ProTunezFXToysProcessor::publishGraph()
 {
-    graphHandover.publish (graphNotes);
+    graphHandover.publish (graphNotes, graphCurves);
     ++graphVer;
 }
 
 void ProTunezFXToysProcessor::loadGraphFromState()
 {
     graphNotes.clear();
+    graphCurves.clear();
     graphSr = 0.0;
     graphDropped = 0;
+    graphCurveDropped = 0;
     graphMessage = {};
     const auto text = apvts.state.getProperty ("tuneGraph").toString().toStdString();
     std::vector<GraphNote> v;
+    std::vector<DrawnCurve> cv;
     double fileSr = 0.0;
-    if (! text.empty() && parse (text, v, fileSr))
+    if (! text.empty() && parse (text, v, cv, fileSr))
     {
         graphNotes = std::move (v);
+        graphCurves = std::move (cv);
         graphSr = fileSr;
         if (prepared && graphSr != sr)
         {
             rescale (graphNotes, graphSr, sr);
+            rescale (graphCurves, graphSr, sr);
             graphSr = sr;
             writeGraphToState();
         }
@@ -311,9 +317,12 @@ void ProTunezFXToysProcessor::loadGraphFromState()
     publishGraph();
 }
 
-void ProTunezFXToysProcessor::setGraphNotes (std::vector<GraphNote> notes)
+void ProTunezFXToysProcessor::setGraphNotes (std::vector<GraphNote> notes) { setGraph (std::move (notes), graphCurves); }
+
+void ProTunezFXToysProcessor::setGraph (std::vector<GraphNote> notes, std::vector<DrawnCurve> curves)
 {
     graphDropped = 0;
+    graphCurveDropped = 0;
     graphMessage = {};
     if ((int) notes.size() > GraphSnapshot::kMaxNotes)
     {
@@ -321,7 +330,25 @@ void ProTunezFXToysProcessor::setGraphNotes (std::vector<GraphNote> notes)
         notes.resize ((size_t) GraphSnapshot::kMaxNotes);
         graphMessage = "The graph holds at most " + juce::String (GraphSnapshot::kMaxNotes) + " notes; " + juce::String (graphDropped) + " were not kept.";
     }
+    {
+        // curves are kept whole, in time order, while they fit in the cap; the rest is counted
+        std::stable_sort (curves.begin(), curves.end(), [] (const DrawnCurve& a, const DrawnCurve& b) { return a.start < b.start; });
+        std::vector<DrawnCurve> keep;
+        long long used = 0;
+        for (auto& c : curves)
+        {
+            if (c.midi.empty()) continue;
+            if (used + (long long) c.midi.size() > kMaxCurvePoints) { graphCurveDropped += (int) c.midi.size(); continue; }
+            used += (long long) c.midi.size();
+            keep.push_back (std::move (c));
+        }
+        curves = std::move (keep);
+        if (graphCurveDropped > 0)
+            graphMessage += juce::String (graphMessage.isEmpty() ? "" : " ") + "The drawn curve holds at most " + juce::String (kMaxCurvePoints) + " points; "
+                            + juce::String (graphCurveDropped) + " were not kept.";
+    }
     graphNotes = std::move (notes);
+    graphCurves = std::move (curves);
     graphSr = sr;
     writeGraphToState();
     publishGraph();

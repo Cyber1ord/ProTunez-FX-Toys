@@ -1251,3 +1251,294 @@ TEST_CASE ("Tune graph: the standalone app shows the host-timeline message and G
     INFO ("mean " << mean << " cents re D3 (Auto: 0, Graph edit: +100)");
     REQUIRE (std::fabs (mean) < 6.0);
 }
+
+// ---------------------------------------------------------------- v0.6 Task 10: freehand drawing of the pitch curve
+namespace
+{
+std::vector<ptfx::DrawnCurve> demoCurves (int n, std::int64_t base = 20000000)
+{
+    std::vector<ptfx::DrawnCurve> v;
+    for (int i = 0; i < n; ++i)
+    {
+        const ptfx::StrokePoint pts[3] = { { base + 100000LL * i, 60.0f + 0.37f * (float) i }, { base + 100000LL * i + 3000, 62.5f }, { base + 100000LL * i + 9100, 59.13f } };
+        ptfx::applyStroke (v, ptfx::resampleStroke (pts, 3, 48000.0, false));
+    }
+    return v;
+}
+
+/** A stroke of `n` mouse points from pt, moving by `d` each step (component coordinates), as DRAW sees it. */
+void drawStroke (ViewFx& fx, juce::Point<float> pt, juce::Point<float> d, int n, bool shift = false)
+{
+    auto& v = *fx.view;
+    v.mouseDown (fx.ev (pt, pt, shift, false));
+    for (int i = 1; i <= n; ++i) v.mouseDrag (fx.ev (pt + d * (float) i, pt, shift, true));
+    v.mouseUp (fx.ev (pt + d * (float) n, pt, shift, true));
+}
+} // namespace
+
+TEST_CASE ("Tune graph view: draw, erase, undo and redo strokes")
+{
+    ViewFx fx;
+    auto& v = *fx.view;
+    v.setTool (ptfx::ui::TuneGraphView::Tool::draw);
+    const float pps = v.pixelsPerSemitone();
+    const auto b0 = v.blockBounds (0);
+    drawStroke (fx, { b0.getX() + 5.0f, b0.getY() - 3.0f * pps }, { 6.0f, -0.5f * pps }, 12);
+    REQUIRE (v.model().curves().size() == 1);
+    REQUIRE (fx.pr.p.getGraphCurves().size() == 1); // the plug-in has it
+    const auto& c1 = v.model().curves()[0];
+    REQUIRE (c1.stepSamples == 240);
+    REQUIRE (c1.midi.size() > 10);
+    for (float m : c1.midi) REQUIRE (std::abs (m * 100 - std::round (m * 100)) < 1e-3);
+    REQUIRE (c1.midi.back() > c1.midi.front() + 2.0f); // it went up with the mouse
+    const auto first = v.model().curves();
+    drawStroke (fx, { b0.getX() + 200.0f, b0.getY() - 4.0f * pps }, { 6.0f, 0.0f }, 10);
+    drawStroke (fx, { b0.getX() + 400.0f, b0.getY() - 2.0f * pps }, { 6.0f, 0.25f * pps }, 10);
+    REQUIRE (v.model().curves().size() == 3);
+    REQUIRE (v.undo());
+    REQUIRE (v.undo());
+    REQUIRE (v.model().curves().size() == 1);
+    REQUIRE (v.model().curves()[0].midi == first[0].midi);
+    REQUIRE (fx.pr.p.getGraphCurves().size() == 1);
+    REQUIRE (v.redo());
+    REQUIRE (v.model().curves().size() == 2);
+    drawStroke (fx, { b0.getX() + 500.0f, b0.getY() - 1.0f * pps }, { 6.0f, 0.0f }, 8); // a new stroke clears redo
+    REQUIRE (v.model().curves().size() == 3);
+    REQUIRE_FALSE (v.redo());
+
+    // ERASE: a drag over the second stroke removes it (one step), and undo brings it back
+    v.setTool (ptfx::ui::TuneGraphView::Tool::erase);
+    const auto second = v.model().curves()[1];
+    const float xa = v.xOfHost (second.start) - 6.0f, xb = v.xOfHost (second.end()) + 6.0f;
+    const auto y = b0.getY();
+    v.mouseDown (fx.ev ({ xa, y }, { xa, y }, false, false));
+    v.mouseDrag (fx.ev ({ xb, y }, { xa, y }, false, true));
+    v.mouseUp (fx.ev ({ xb, y }, { xa, y }, false, true));
+    REQUIRE (v.model().curves().size() == 2);
+    REQUIRE (v.undo());
+    REQUIRE (v.model().curves().size() == 3);
+    REQUIRE (v.model().curves()[1].midi == second.midi);
+
+    // SPLIT mode (untested in Task 9) still splits on a click; choosing DRAW turns it off and a click on a block then draws nothing and splits nothing
+    {
+        ViewFx sp;
+        auto& w = *sp.view;
+        w.setSplitMode (true);
+        const auto c = w.blockBounds (1).getCentre();
+        w.mouseDown (sp.ev (c, c, false, false));
+        w.mouseUp (sp.ev (c, c, false, false));
+        REQUIRE (w.model().notes().size() == 4);
+        w.setTool (ptfx::ui::TuneGraphView::Tool::draw);
+        REQUIRE_FALSE (w.splitModeOn());
+        w.mouseDown (sp.ev (c, c, false, false));
+        w.mouseUp (sp.ev (c, c, false, false));
+        REQUIRE (w.model().notes().size() == 4);
+        REQUIRE (w.model().curves().empty()); // a click is not a stroke
+    }
+
+    // SNAP rounds to whole semitones and Shift inverts it
+    ViewFx e1;
+    e1.view->setTool (ptfx::ui::TuneGraphView::Tool::draw);
+    e1.view->setSnap (true);
+    drawStroke (e1, { 300.0f, 100.0f }, { 5.0f, 0.37f * pps }, 14);
+    REQUIRE (e1.view->model().curves().size() == 1);
+    for (float m : e1.view->model().curves()[0].midi) REQUIRE (m == std::round (m));
+    drawStroke (e1, { 500.0f, 100.0f }, { 5.0f, 0.37f * pps }, 14, true); // Shift while drawing: SNAP inverted = free
+    bool free = false;
+    for (float m : e1.view->model().curves()[1].midi) free |= std::abs (m - std::round (m)) > 0.05f;
+    REQUIRE (free);
+
+    // mixed with block drags: 33 edits then 32 undos give the state after edit 1 (one shared 32-step stack)
+    ViewFx e2;
+    auto& w = *e2.view;
+    const float p2 = w.pixelsPerSemitone();
+    std::vector<ptfx::GraphNote> n1;
+    std::vector<ptfx::DrawnCurve> c1x;
+    for (int k = 0; k < 33; ++k)
+    {
+        if (k % 2 == 0)
+        {
+            w.setTool (ptfx::ui::TuneGraphView::Tool::draw);
+            drawStroke (e2, { 100.0f + 20.0f * (float) k, 90.0f }, { 4.0f, 0.1f * p2 }, 4);
+        }
+        else
+        {
+            w.setTool (ptfx::ui::TuneGraphView::Tool::select);
+            e2.drag (w.blockBounds (0).getCentre(), -1.0f * p2);
+        }
+        if (k == 0) { n1 = w.model().notes(); c1x = w.model().curves(); }
+    }
+    REQUIRE (w.model().curves().size() >= 2);
+    for (int k = 0; k < 32; ++k) REQUIRE (w.undo());
+    REQUIRE_FALSE (w.undo());
+    REQUIRE (w.model().notes()[0].targetMidi == n1[0].targetMidi);
+    REQUIRE (w.model().curves().size() == c1x.size());
+    REQUIRE (w.model().curves()[0].midi == c1x[0].midi);
+    REQUIRE (e2.pr.p.getGraphCurves().size() == c1x.size());
+}
+
+TEST_CASE ("Tune graph: drawn curves survive saving and reloading, and a v1 graph text still loads")
+{
+    const auto notes = demoNotes (3);
+    const auto curves = demoCurves (3);
+    REQUIRE (curves.size() == 3);
+    juce::MemoryBlock blob;
+    {
+        Proc a;
+        a.p.setGraph (notes, curves);
+        REQUIRE (a.p.getGraphCurves().size() == 3);
+        a.p.getStateInformation (blob);
+    }
+    {
+        Proc b;
+        b.p.setStateInformation (blob.getData(), (int) blob.getSize());
+        REQUIRE (b.p.getGraphNotes().size() == 3);
+        const auto got = b.p.getGraphCurves();
+        REQUIRE (got.size() == 3);
+        for (size_t i = 0; i < 3; ++i)
+        {
+            REQUIRE (got[i].start == curves[i].start);
+            REQUIRE (got[i].stepSamples == curves[i].stepSamples);
+            REQUIRE (got[i].midi.size() == curves[i].midi.size());
+            REQUIRE (std::memcmp (got[i].midi.data(), curves[i].midi.data(), curves[i].midi.size() * sizeof (float)) == 0); // bit-exact
+        }
+    }
+    {
+        Proc c (44100.0); // a 48 kHz session opened at 44.1 kHz: stroke times follow the rate (start within 1 sample, 5 ms grid)
+        c.p.setStateInformation (blob.getData(), (int) blob.getSize());
+        const auto got = c.p.getGraphCurves();
+        REQUIRE (got.size() == 3);
+        for (size_t i = 0; i < 3; ++i)
+        {
+            REQUIRE (std::llabs (got[i].start - (std::int64_t) std::llround ((double) curves[i].start * 44100.0 / 48000.0)) <= 1);
+            REQUIRE (got[i].stepSamples == 221);
+        }
+    }
+    {
+        // a v1 text (notes only, as Task 8 wrote it) loads to the same notes and no curves
+        Proc d;
+        d.p.apvts.state.setProperty ("tuneGraph", juce::String (ptfx::serialise (notes, 48000.0)), nullptr);
+        REQUIRE (juce::String (ptfx::serialise (notes, 48000.0)).startsWith ("PTG1"));
+        juce::MemoryBlock v1blob;
+        d.p.getStateInformation (v1blob);
+        Proc e;
+        e.p.setStateInformation (v1blob.getData(), (int) v1blob.getSize());
+        REQUIRE (e.p.getGraphNotes().size() == 3);
+        REQUIRE (e.p.getGraphNotes()[1].targetMidi == notes[1].targetMidi);
+        REQUIRE (e.p.getGraphCurves().empty());
+    }
+}
+
+TEST_CASE ("Tune draw: the curve buffer is capped at 2^18 points and swapping it allocates nothing on the audio thread")
+{
+    // the cap: two big curves fill the buffer; a stroke drawn on the screen past it is refused, counted and explained
+    {
+        ViewFx fx;
+        std::vector<ptfx::DrawnCurve> big;
+        for (int i = 0; i < 2; ++i)
+        {
+            ptfx::DrawnCurve c;
+            c.start = 50000000LL + 40000000LL * i;
+            c.stepSamples = 240;
+            c.midi.assign (131000, 60.0f);
+            big.push_back (c);
+        }
+        fx.pr.p.setGraph (viewNotes(), big);
+        fx.view = std::make_unique<ptfx::ui::TuneGraphView> (fx.pr.p);
+        fx.view->setBounds (0, 0, 900, 270);
+        fx.view->fitToNotes();
+        REQUIRE (fx.view->model().curves().size() == 2);
+        fx.view->setTool (ptfx::ui::TuneGraphView::Tool::draw);
+        drawStroke (fx, { 60.0f, 120.0f }, { 3.0f, 0.0f }, 280); // ~ 840 px: far more than the 144 free points
+        REQUIRE (fx.view->model().curves().size() == 2);
+        REQUIRE (fx.view->model().refusedStrokes() == 1);
+        REQUIRE (fx.pr.p.getGraphMessage().contains ("262144"));
+        REQUIRE (fx.pr.p.getGraphCurves().size() == 2);
+        // the plug-in side keeps whole curves up to the cap and counts the rest
+        Proc pr;
+        std::vector<ptfx::DrawnCurve> three;
+        for (int i = 0; i < 3; ++i)
+        {
+            ptfx::DrawnCurve c;
+            c.start = 1000000LL * (i + 1) * 100;
+            c.stepSamples = 240;
+            c.midi.assign (100000, 61.0f);
+            three.push_back (c);
+        }
+        pr.p.setGraph ({}, three);
+        REQUIRE (pr.p.getGraphCurves().size() == 2);
+        REQUIRE (pr.p.graphCurvePointsDropped() == 100000);
+        REQUIRE (pr.p.getGraphMessage().contains ("262144"));
+    }
+
+    Proc pr;
+    pr.set ("effect", 8.0f);
+    pr.set ("tune_mix", 100.0f);
+    pr.set ("tune_mode", 1.0f);
+    FakePlayHead head;
+    pr.p.setPlayHead (&head);
+    pr.p.setGraph (demoNotes (4), demoCurves (4, 1000000));
+    pr.silence (24000);
+    const auto s = ptfx::test::vowel (96000, 220.0f, 48000.0);
+    juce::AudioBuffer<float> in (2, 96000);
+    for (int i = 0; i < 96000; ++i) { in.setSample (0, i, s.l[(size_t) i]); in.setSample (1, i, s.l[(size_t) i]); }
+    std::atomic<bool> done { false };
+    std::atomic<int> swaps { 0 };
+    std::thread messageThread ([&]
+    {
+        tlNoCount = true;
+        for (int k = 0; k < 100; ++k)
+        {
+            pr.p.setGraph (demoNotes (1 + k % 40), demoCurves (1 + k % 30, 1000000)); // building, publishing and freeing happen here
+            ++swaps;
+            std::this_thread::sleep_for (std::chrono::milliseconds (1));
+        }
+        done = true;
+    });
+    juce::MidiBuffer midi;
+    juce::AudioBuffer<float> sub (2, 512);
+    gAllocs.store (0);
+    gCountAllocs.store (true);
+    long blocks = 0;
+    int pos = 0;
+    while (! done.load() || blocks < 40)
+    {
+        juce::AudioPlayHead::PositionInfo info;
+        info.setTimeInSamples (1000000 + 512 * blocks); info.setIsPlaying (true); info.setBpm (120.0);
+        head.pos = info;
+        sub.copyFrom (0, 0, in, 0, pos, 512);
+        sub.copyFrom (1, 0, in, 1, pos, 512);
+        pr.p.processBlock (sub, midi);
+        pos = (pos + 512) % (96000 - 512);
+        ++blocks;
+    }
+    gCountAllocs.store (false);
+    messageThread.join();
+    INFO ("blocks " << blocks << " swaps " << swaps.load());
+    REQUIRE (swaps.load() == 100);
+    REQUIRE (gAllocs.load() == 0);
+    REQUIRE (pr.p.getGraphCurves().size() == demoCurves (1 + 99 % 30, 1000000).size());
+
+    // the last swap really reaches the audio thread: a drawn flat curve at A#3 over the A3 vowel plays one semitone up
+    const ptfx::StrokePoint flat[2] = { { 5000000, 58.0f }, { 5000000 + 96000, 58.0f } };
+    pr.p.setGraph ({}, { ptfx::resampleStroke (flat, 2, 48000.0, false) });
+    std::vector<float> out;
+    for (int i = 0; i < 96000; i += 512)
+    {
+        juce::AudioPlayHead::PositionInfo info;
+        info.setTimeInSamples (5000000 + i); info.setIsPlaying (true); info.setBpm (120.0);
+        head.pos = info;
+        sub.copyFrom (0, 0, in, 0, i, 512);
+        sub.copyFrom (1, 0, in, 1, i, 512);
+        pr.p.processBlock (sub, midi);
+        for (int k = 0; k < 512; ++k) out.push_back (sub.getSample (0, k));
+    }
+    double mean = 0.0;
+    int cnt = 0;
+    for (const auto& f : ptfx::test::yinTrack (out, 48000.0, 30000, 90000)) { mean += 1200.0 * std::log2 (f.hz / (220.0 * std::pow (2.0, 1.0 / 12.0))); ++cnt; }
+    REQUIRE (cnt > 10);
+    mean /= cnt;
+    INFO ("mean " << mean << " cents re A#3");
+    REQUIRE (std::fabs (mean) < 10.0);
+    pr.p.setPlayHead (nullptr);
+}
