@@ -31,6 +31,7 @@ EffectId ProTunezFXToysProcessor::getActiveEffect() const
 
 Effect* ProTunezFXToysProcessor::engine (EffectId e)
 {
+    if (probe != nullptr) return probe;
     switch (e)
     {
         case EffectId::heat:  return &heat;
@@ -40,6 +41,11 @@ Effect* ProTunezFXToysProcessor::engine (EffectId e)
         case EffectId::wider: case EffectId::filter: case EffectId::crystal: case EffectId::space:
         default:              return nullptr; // not built yet: passes audio through
     }
+}
+
+void ProTunezFXToysProcessor::forEachMidiEngine (const juce::MidiMessage&)
+{
+    // Empty until Task 7 (Tune takes MIDI too): engines other than Voice Morph that want the message are called here.
 }
 
 float ProTunezFXToysProcessor::getMeter() const
@@ -95,13 +101,19 @@ void ProTunezFXToysProcessor::processBlock (juce::AudioBuffer<float>& buffer, ju
     const int n = buffer.getNumSamples();
     if (n == 0) return;
 
-    // Tempo for synced effects; 120 BPM when the host gives none.
-    double bpm = 120.0;
+    // Tempo and transport for synced effects; 120 BPM, position 0 and "stopped" when the host gives none.
+    Transport tr;
     if (auto* ph = getPlayHead())
         if (auto pos = ph->getPosition())
-            if (auto b = pos->getBpm()) if (*b > 0.0) bpm = *b;
+        {
+            if (auto b = pos->getBpm()) if (*b > 0.0) tr.bpm = *b;
+            if (auto q = pos->getPpqPosition()) tr.ppq = *q;
+            if (auto t = pos->getTimeInSamples()) tr.timeInSamples = *t;
+            tr.playing = pos->getIsPlaying();
+        }
+    const double bpm = tr.bpm;
     for (int i = 0; i < kNumEffects; ++i)
-        if (auto* e = engine ((EffectId) i)) e->setTempo (bpm);
+        if (auto* e = engine ((EffectId) i)) { e->setTempo (bpm); e->setTransport (tr); }
     // Echo can run from its own Tap tempo instead of the host.
     const double eb = params::getb (apvts, "echo_usehost") ? bpm : (double) params::get (apvts, "echo_bpm");
     echo.setTempo (eb);
@@ -120,6 +132,7 @@ void ProTunezFXToysProcessor::processBlock (juce::AudioBuffer<float>& buffer, ju
         if (m.isNoteOn()) morph.noteOn (m.getNoteNumber());
         else if (m.isNoteOff()) morph.noteOff (m.getNoteNumber());
         else if (m.isAllNotesOff() || m.isAllSoundOff()) morph.allNotesOff();
+        forEachMidiEngine (m);
     }
 
     // Menu changed: fade out, swap at silence, fade in.

@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <vector>
 
 namespace ptfx
@@ -243,6 +244,15 @@ private:
     bool swapFlag = false;
 };
 
+/** Where the host transport is at the start of a block (Graph mode and the stutter need it).
+    bpm is the host tempo (120 when the host gives none); ppq and timeInSamples are 0 when the host gives none. */
+struct Transport
+{
+    double bpm = 120.0, ppq = 0.0;
+    std::int64_t timeInSamples = 0;
+    bool playing = false;
+};
+
 /** Every effect processes a stereo block in place. */
 class Effect
 {
@@ -254,6 +264,8 @@ public:
     /** Samples of delay this effect adds (so the rack can line up the dry signal). */
     virtual int latency() const { return 0; }
     virtual void setTempo (double /*bpm*/) {}
+    /** Called once per block before process(), on the audio thread. Must not allocate. */
+    virtual void setTransport (const Transport&) {}
     /** A 0..1 value for the effect's meter (attitude, gain reduction...). */
     virtual float meter() const { return 0.0f; }
 };

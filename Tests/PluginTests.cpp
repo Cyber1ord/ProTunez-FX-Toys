@@ -1,6 +1,7 @@
 // Tests that need JUCE: presets, A/B, revert. Uses the real parameter layout.
 #include "../Source/Params/Layout.h"
 #include "../Source/PresetManager.h"
+#include "Golden.h"
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
@@ -426,4 +427,267 @@ TEST_CASE ("Voice Morph: every factory preset loads and plays finite")
         REQUIRE (allFiniteBuf (out));
         REQUIRE (peakOf (out) < 4.0f);
     }
+}
+
+// ---------------------------------------------------------------- v0.6 Task 1: golden generation (hidden)
+// `PluginTests "[.golden-dump]"` writes the numbers that Tests/Golden.h holds, into $PTFX_GOLDEN_OUT.
+// Golden.h is generated from this dump by tools/gen-golden.py; run it only on an unedited engine.
+#include <fstream>
+
+namespace
+{
+constexpr int kGoldenFrames = 30; // 1.5 s in 50 ms frames
+
+juce::AudioBuffer<float> goldenSignal()
+{
+    // Vowel at 150 Hz (formant humps at 700 and 1200 Hz, peak 0.3) plus a 20 ms noise burst at 0.5 s.
+    const double sr = 48000.0, twoPi = 6.283185307179586;
+    const int n = (int) (1.5 * sr);
+    std::vector<double> a;
+    for (int k = 1; (double) k * 150.0 < 6000.0; ++k)
+    {
+        const double hz = (double) k * 150.0, e1 = (hz - 700.0) / 150.0, e2 = (hz - 1200.0) / 200.0;
+        a.push_back (std::exp (-e1 * e1) + 0.6 * std::exp (-e2 * e2) + 0.05);
+    }
+    std::vector<double> y ((size_t) n);
+    double pk = 0.0;
+    for (int i = 0; i < n; ++i)
+    {
+        double s = 0.0;
+        for (size_t k = 0; k < a.size(); ++k) s += a[k] * std::sin (twoPi * (double) (k + 1) * 150.0 * i / sr);
+        y[(size_t) i] = s;
+        pk = std::max (pk, std::fabs (s));
+    }
+    juce::AudioBuffer<float> b (2, n);
+    std::uint32_t rng = 12345u;
+    for (int i = 0; i < n; ++i)
+    {
+        float v = (float) (0.3 * y[(size_t) i] / pk);
+        if (i >= (int) (0.5 * sr) && i < (int) (0.5 * sr) + (int) (0.02 * sr))
+        {
+            rng = rng * 1664525u + 1013904223u;
+            v += 0.2f * ((float) (rng >> 8) / 8388608.0f - 1.0f);
+        }
+        b.setSample (0, i, v); b.setSample (1, i, v);
+    }
+    return b;
+}
+
+/** Fills `frames` (L then R, kGoldenFrames each) with the RMS of each 50 ms frame, returns the peak of both channels. */
+float goldenSummary (const juce::AudioBuffer<float>& out, float* frames)
+{
+    float pk = 0.0f;
+    for (int ch = 0; ch < 2; ++ch)
+        for (int f = 0; f < kGoldenFrames; ++f)
+        {
+            double acc = 0.0;
+            for (int i = f * 2400; i < (f + 1) * 2400; ++i) acc += (double) out.getSample (ch, i) * out.getSample (ch, i);
+            frames[ch * kGoldenFrames + f] = (float) std::sqrt (acc / 2400.0);
+        }
+    for (int ch = 0; ch < 2; ++ch) pk = std::max (pk, out.getMagnitude (ch, 0, out.getNumSamples()));
+    return pk;
+}
+
+float goldenFramesFor (EffectId e, const juce::String& category, const juce::String& name, float* frames)
+{
+    Proc pr;
+    pr.set ("effect", (float) (int) e);
+    pr.p.prepareToPlay (48000.0, 512); // the menu choice is the running effect from the start
+    pr.p.presets.load (e, category, name);
+    return goldenSummary (pr.run (goldenSignal()), frames);
+}
+} // namespace
+
+TEST_CASE ("Golden dump: writes the v0.5 reference numbers (run only on purpose)", "[.golden-dump]")
+{
+    const char* dirEnv = std::getenv ("PTFX_GOLDEN_OUT");
+    REQUIRE (dirEnv != nullptr);
+    const juce::File dir (dirEnv);
+    dir.createDirectory();
+
+    Proc pr;
+    {
+        std::ofstream o (dir.getChildFile ("params.txt").getFullPathName().toStdString());
+        for (auto* p : pr.p.getParameters())
+            if (auto* rp = dynamic_cast<juce::RangedAudioParameter*> (p))
+            {
+                const auto r = rp->getNormalisableRange();
+                juce::String items;
+                if (auto* c = dynamic_cast<juce::AudioParameterChoice*> (rp)) items = c->choices.joinIntoString ("|");
+                o << rp->paramID << "\t" << juce::String (r.start, 9) << "\t" << juce::String (r.end, 9) << "\t" << juce::String (r.interval, 9) << "\t"
+                  << juce::String (r.skew, 9) << "\t" << juce::String (rp->convertFrom0to1 (rp->getDefaultValue()), 9) << "\t" << items << "\n";
+            }
+    }
+    {
+        std::ofstream o (dir.getChildFile ("presets.txt").getFullPathName().toStdString());
+        for (auto e : { EffectId::heat, EffectId::echo, EffectId::plate, EffectId::morph })
+            for (auto& fp : factoryPresets (e))
+            {
+                float frames[2 * kGoldenFrames];
+                const float pk = goldenFramesFor (e, fp.category, fp.name, frames);
+                o << (int) e << "\t" << fp.category << "\t" << fp.name << "\t" << juce::String (pk, 9);
+                for (float v : frames) o << "\t" << juce::String (v, 9);
+                o << "\n";
+            }
+    }
+    for (int i = 0; i < 8; ++i)
+    {
+        Proc one;
+        one.set ("effect", (float) i);
+        juce::MemoryBlock mb;
+        one.p.getStateInformation (mb);
+        auto xml = juce::AudioProcessor::getXmlFromBinary (mb.getData(), (int) mb.getSize());
+        REQUIRE (xml != nullptr);
+        dir.getChildFile ("session" + juce::String (i) + ".xml").replaceWithText (xml->toString (juce::XmlElement::TextFormat().singleLine().withoutHeader()));
+    }
+}
+
+// ---------------------------------------------------------------- v0.6 Task 1: guards and transport
+TEST_CASE ("Parameters: every v0.5 ID keeps its range, default and choice list")
+{
+    Proc pr;
+    int checked = 0;
+    for (auto& g : golden::kParams)
+    {
+        INFO ("parameter " << g.id);
+        auto* rp = dynamic_cast<juce::RangedAudioParameter*> (pr.p.apvts.getParameter (g.id));
+        REQUIRE (rp != nullptr);
+        const auto r = rp->getNormalisableRange();
+        REQUIRE (r.start == Approx (g.start).margin (1e-6));
+        REQUIRE (r.interval == Approx (g.interval).margin (1e-6));
+        REQUIRE (r.skew == Approx (g.skew).margin (1e-6));
+        REQUIRE (rp->convertFrom0to1 (rp->getDefaultValue()) == Approx (g.def).margin (1e-5));
+        juce::String items;
+        if (auto* c = dynamic_cast<juce::AudioParameterChoice*> (rp)) items = c->choices.joinIntoString ("|");
+        if (juce::String (g.id) == "effect")
+        {
+            // The one written exception (Task 2 appends Tune and Freeze): the v0.5 items stay first and the count follows kNumEffects.
+            auto* c = dynamic_cast<juce::AudioParameterChoice*> (rp);
+            REQUIRE (c != nullptr);
+            REQUIRE (c->choices.size() == kNumEffects);
+            REQUIRE (r.end == Approx ((float) (kNumEffects - 1)).margin (1e-6));
+            REQUIRE (juce::String (g.items).startsWith ("Heat|Echo|Plate|Voice Morph|Wider|Filter|Crystal Echo|Space"));
+            REQUIRE (items.startsWith (g.items));
+            REQUIRE (g.def == 0.0f);
+        }
+        else
+        {
+            REQUIRE (r.end == Approx (g.end).margin (1e-6));
+            REQUIRE (items == juce::String (g.items));
+        }
+        ++checked;
+    }
+    REQUIRE (checked == 98);
+    // Nothing else crept in before Task 2: the layout still has exactly these IDs.
+    REQUIRE (pr.p.getParameters().size() == checked);
+}
+
+#if JUCE_LINUX
+TEST_CASE ("Presets: every v0.5 factory preset sounds as it did")
+{
+    int count[4] = {};
+    for (auto& g : golden::kPresets)
+    {
+        INFO ("effect " << g.effect << " " << g.category << " / " << g.name);
+        float frames[2 * golden::kFrames];
+        const float pk = goldenFramesFor ((EffectId) g.effect, g.category, g.name, frames);
+        REQUIRE (std::fabs (pk - g.peak) < 1e-5f);
+        for (int i = 0; i < 2 * golden::kFrames; ++i)
+        {
+            INFO ("frame " << i);
+            REQUIRE (std::fabs (frames[i] - g.rms[i]) < 1e-5f);
+        }
+        ++count[g.effect];
+    }
+    for (auto e : { EffectId::heat, EffectId::echo, EffectId::plate, EffectId::morph })
+        REQUIRE ((int) factoryPresets (e).size() == count[(int) e]); // none added or removed
+}
+#endif
+
+TEST_CASE ("Sessions: a v0.5 session with each effect index 0-7 restores the same effect")
+{
+    const char* names[8] = { "Heat", "Echo", "Plate", "Voice Morph", "Wider", "Filter", "Crystal Echo", "Space" };
+    for (int i = 0; i < 8; ++i)
+    {
+        INFO ("effect index " << i);
+        auto xml = juce::XmlDocument::parse (golden::kSessions[i]);
+        REQUIRE (xml != nullptr);
+        juce::MemoryBlock blob;
+        juce::AudioProcessor::copyXmlToBinary (*xml, blob);
+        Proc pr;
+        pr.p.setStateInformation (blob.getData(), (int) blob.getSize());
+        REQUIRE ((int) pr.p.getActiveEffect() == i);
+        REQUIRE (juce::String (effectName (pr.p.getActiveEffect())) == names[i]);
+    }
+}
+
+TEST_CASE ("EffectId: values 0-7 are frozen")
+{
+    static_assert ((int) EffectId::heat == 0 && (int) EffectId::echo == 1 && (int) EffectId::plate == 2 && (int) EffectId::morph == 3
+                       && (int) EffectId::wider == 4 && (int) EffectId::filter == 5 && (int) EffectId::crystal == 6 && (int) EffectId::space == 7,
+                   "saved sessions store these indices: never reorder, only append");
+    CHECK ((int) EffectId::heat == 0);   CHECK ((int) EffectId::echo == 1);   CHECK ((int) EffectId::plate == 2);  CHECK ((int) EffectId::morph == 3);
+    CHECK ((int) EffectId::wider == 4);  CHECK ((int) EffectId::filter == 5); CHECK ((int) EffectId::crystal == 6); CHECK ((int) EffectId::space == 7);
+    const char* names[8] = { "Heat", "Echo", "Plate", "Voice Morph", "Wider", "Filter", "Crystal Echo", "Space" };
+    const char* likes[8] = { "Decapitator", "EchoBoy", "SuperPlate", "Little AlterBoy", "MicroShift", "FilterFreak", "Crystallizer", "SpaceBlender" };
+    const char* prefixes[8] = { "heat_", "echo_", "plate_", "morph_", "wider_", "filter_", "crystal_", "space_" };
+    for (int i = 0; i < 8; ++i)
+    {
+        CHECK (juce::String (effectName ((EffectId) i)) == names[i]);
+        CHECK (juce::String (effectLike ((EffectId) i)) == likes[i]);
+        CHECK (juce::String (effectPrefix ((EffectId) i)) == prefixes[i]);
+    }
+}
+
+namespace
+{
+struct FakePlayHead : juce::AudioPlayHead
+{
+    juce::Optional<PositionInfo> pos;
+    juce::Optional<PositionInfo> getPosition() const override { return pos; }
+};
+
+struct ProbeEffect : Effect
+{
+    Transport last;
+    int calls = 0;
+    void prepare (double, int) override {}
+    void reset() override {}
+    void process (float*, float*, int) override {}
+    void setTransport (const Transport& t) override { last = t; ++calls; }
+};
+} // namespace
+
+TEST_CASE ("Transport: the processor hands host bpm, ppq, sample time and play state to the running effect")
+{
+    Proc pr;
+    ProbeEffect probe;
+    FakePlayHead head;
+    pr.p.setProbe (&probe);
+    pr.p.prepareToPlay (48000.0, 512);
+    pr.p.setPlayHead (&head);
+
+    juce::AudioPlayHead::PositionInfo info;
+    info.setBpm (93.5); info.setPpqPosition (17.25); info.setTimeInSamples (123456789012LL); info.setIsPlaying (true);
+    head.pos = info;
+    pr.silence (512);
+    REQUIRE (probe.calls >= 1);
+    CHECK (probe.last.bpm == Approx (93.5));
+    CHECK (probe.last.ppq == Approx (17.25));
+    CHECK (probe.last.timeInSamples == 123456789012LL);
+    CHECK (probe.last.playing);
+
+    info.setIsPlaying (false); info.setBpm (140.0);
+    head.pos = info;
+    pr.silence (512);
+    CHECK_FALSE (probe.last.playing);
+    CHECK (probe.last.bpm == Approx (140.0));
+
+    head.pos = juce::nullopt; // no position from the host: documented defaults
+    pr.silence (512);
+    CHECK (probe.last.bpm == Approx (120.0));
+    CHECK (probe.last.ppq == 0.0);
+    CHECK (probe.last.timeInSamples == 0);
+    CHECK_FALSE (probe.last.playing);
+    pr.p.setPlayHead (nullptr);
 }

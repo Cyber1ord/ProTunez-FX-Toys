@@ -85,12 +85,17 @@ public:
 
     static juce::AudioProcessorValueTreeState::ParameterLayout createLayout();
 
+    /** Test only: when set, every effect slot is this object (call before prepareToPlay). */
+    void setProbe (ptfx::Effect* e) { probe = e; }
+
 private:
     ptfx::Effect* engine (ptfx::EffectId e);
     void pushParams (ptfx::EffectId e);
+    void forEachMidiEngine (const juce::MidiMessage&);
     void runEffect (ptfx::EffectId e, float* l, float* r, int n);
     void processChunk (float* l, float* r, int n);
 
+    ptfx::Effect* probe = nullptr;
     ptfx::Heat heat;
     ptfx::Echo echo;
     ptfx::Plate plate;
