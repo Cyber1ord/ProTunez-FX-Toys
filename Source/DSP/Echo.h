@@ -3,6 +3,7 @@
 
 #include "Analog.h"
 #include "Common.h"
+#include "EchoEngine.h"
 #include <array>
 #include <cstring>
 #include <random>
@@ -82,6 +83,14 @@ public:
         int   styleIndex = -1;    // which style's engine to run (-1 = none)
         float duck = 0.0f;        // 0..1
         bool  freeze = false;
+        // Echo engines (v0.6 Task 11). engine 0 = Style: the v0.5 path, untouched. 1..7 = EchoEngines::Engine.
+        int   engine = 0;
+        float enginePitch = 12.0f;  // semitones (Pitch, Voice Pitch)
+        float engineFine = 0.0f;    // cents
+        bool  pitchLoop = true;     // Pitch: in the loop (shimmer) or on the output only
+        float ghostShift = 0.0f;    // Hz (Ghost)
+        int   ratioIndex = 1;       // Ratio: 1:2, 2:3, 3:4, 4:5, Golden, 1:1 (even)
+        float engineWindowMs = 80.0f; // Pitch and Reverse cross-fade window
     };
 
     // ------------------------------------------------------------------ helpers (tested)
@@ -163,7 +172,15 @@ public:
         outGain.setTarget (dbToGain (clampv (p.outDb, -24.0f, 24.0f)));
         feedback.setTarget (p.freeze ? 1.0f : clampv (p.feedback, 0.0f, 1.1f));
         width.setTarget (clampv (p.width, 0.0f, 1.0f));
-        if (p.styleIndex != engApplied) applyEngine();
+        {
+            EchoEngines::Cfg c;
+            c.engine = clampv (p.engine, 0, (int) EchoEngines::numEngines - 1);
+            c.semitones = p.enginePitch; c.fineCents = p.engineFine; c.pitchLoop = p.pitchLoop;
+            c.ghostHz = p.ghostShift; c.ratioIdx = p.ratioIndex; c.windowMs = p.engineWindowMs;
+            c.saturation = p.saturation; c.lowCutHz = p.lowCutHz; c.highCutHz = p.highCutHz;
+            engines.configure (c);
+        }
+        if (engineKey() != engApplied) applyEngine();
         smearComp.setTarget (eng.kind == EngineKind::spring && ! p.freeze ? smearSumSamples() : 0.0f);
         updateTimes();
         updateFilters();
@@ -193,6 +210,7 @@ public:
         sr = sampleRate;
         const int maxSamples = (int) (sr * kMaxSeconds) + 64;
         for (auto& d : line) d.allocate (maxSamples);
+        engines.prepare (sr, maxSamples);
         for (int c = 0; c < 2; ++c) for (auto& ap : diff[c]) ap.allocate ((int) (0.05 * sr) + 8);
         for (auto* s : { &mix, &inGain, &outGain, &feedback, &width, &duckGain }) s->prepare (sr, 30.0f);
         for (auto& t : timeSm) t.prepare (sr, 120.0f); // glide = tape-style pitch bend when the time changes
@@ -218,6 +236,7 @@ public:
     void reset() override
     {
         for (auto& d : line) d.reset();
+        engines.reset();
         for (int c = 0; c < 2; ++c)
         {
             for (auto& ap : diff[c]) ap.reset();
@@ -241,12 +260,31 @@ public:
 
     void process (float* left, float* right, int n) override
     {
+        if (params.engine == EchoEngines::voicePitch)
+        {
+            // Voice Pitch runs Voice Morph over the block first (in chunks), then the echo reads its output.
+            while (n > 0)
+            {
+                const int c = std::min (n, EchoEngines::kChunk);
+                engines.voiceBlock (left, right, c);
+                processChunk (left, right, c, engines.voiceOut());
+                left += c; right += c; n -= c;
+            }
+            return;
+        }
+        processChunk (left, right, n, nullptr);
+    }
+
+private:
+    void processChunk (float* left, float* right, int n, const float* voice)
+    {
+        const bool eng1 = params.engine != 0;
         for (int i = 0; i < n; ++i)
         {
             if ((++engCtr & 31) == 0) updateEngineCoefs (false);
             const float ig = inGain.next(), og = outGain.next(), fb = feedback.next(), m = mix.next(), w = width.next();
             const float dryL = left[i], dryR = right[i];
-            const float in = params.freeze ? 0.0f : 0.5f * (dryL + dryR) * ig;
+            const float in = params.freeze ? 0.0f : (voice != nullptr ? voice[i] : 0.5f * (dryL + dryR)) * ig;
 
             // Ducking: follow the input level and turn the echoes down while it is loud.
             const float lvl = std::max (std::fabs (dryL), std::fabs (dryR));
@@ -261,6 +299,13 @@ public:
             const float fade = engineTick (mod);
 
             float eL = 0.0f, eR = 0.0f;
+            if (eng1)
+            {
+                const float T = timeSm[0].next();
+                timeSm[1].next();
+                eL = engines.tick (in, T, fb, params.freeze, clampv (params.lrOffsetMs, 0.0f, 25.0f) * 0.001f * (float) sr, eR);
+            }
+            else
             switch (params.mode)
             {
                 case dual:     processDual (in, fb, mod, eL, eR); break;
@@ -271,7 +316,7 @@ public:
             }
 
             // Stereo width: Single widens with its L/R offset copy, the other modes narrow towards mono.
-            if (params.mode == single) eR = eL + w * (eR - eL);
+            if (eng1 || params.mode == single) eR = eL + w * (eR - eL);
             else
             {
                 const float mid = 0.5f * (eL + eR), side = 0.5f * (eL - eR) * w;
@@ -292,8 +337,10 @@ public:
         }
     }
 
-private:
+    int engineKey() const { return params.styleIndex + (params.engine != 0 ? 100000 : 0); }
+
     Params params;
+    EchoEngines engines;
     RhythmPattern custom;
     double sr = 44100.0, bpm = 120.0;
     DelayLine line[2];
@@ -457,8 +504,8 @@ private:
     /** Takes the engine of the chosen style. Only settings change here: the state of the blocks is left alone. */
     void applyEngine()
     {
-        engApplied = params.styleIndex;
-        eng = (engApplied >= 0 && engApplied < numStyles()) ? styles()[(size_t) engApplied].engine : EngineDef {};
+        engApplied = engineKey();
+        eng = (params.engine == 0 && params.styleIndex >= 0 && params.styleIndex < numStyles()) ? styles()[(size_t) params.styleIndex].engine : EngineDef {};
         noiseLin = eng.noiseDb <= -120.0f ? 0.0f : dbToGain (eng.noiseDb);
         for (int c = 0; c < 2; ++c)
         {
