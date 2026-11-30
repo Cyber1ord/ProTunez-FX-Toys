@@ -8,6 +8,7 @@ std::unique_ptr<EffectView> makeEchoView (ProTunezFXToysProcessor&);
 std::unique_ptr<EffectView> makePlateView (ProTunezFXToysProcessor&);
 std::unique_ptr<EffectView> makeMorphView (ProTunezFXToysProcessor&);
 std::unique_ptr<EffectView> makeTuneView (ProTunezFXToysProcessor&);
+std::unique_ptr<EffectView> makeFreezeView (ProTunezFXToysProcessor&);
 
 std::unique_ptr<EffectView> makeView (EffectId e, ProTunezFXToysProcessor& p)
 {
@@ -18,7 +19,8 @@ std::unique_ptr<EffectView> makeView (EffectId e, ProTunezFXToysProcessor& p)
         case EffectId::plate: return makePlateView (p);
         case EffectId::morph: return makeMorphView (p);
         case EffectId::tune: return makeTuneView (p);
-        case EffectId::wider: case EffectId::filter: case EffectId::crystal: case EffectId::space: case EffectId::freeze:
+        case EffectId::freeze: return makeFreezeView (p);
+        case EffectId::wider: case EffectId::filter: case EffectId::crystal: case EffectId::space:
         default: return std::make_unique<ComingSoonView> (p, e);
     }
 }

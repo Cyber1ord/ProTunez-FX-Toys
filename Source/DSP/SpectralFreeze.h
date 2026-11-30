@@ -18,6 +18,7 @@
 #include "Common.h"
 #include "Fft.h"
 #include <cmath>
+#include <atomic>
 #include <cstdint>
 #include <vector>
 
@@ -88,6 +89,7 @@ public:
         levelSm.snap (levelGain);
         ch[0].seed = 0x1234567u; ch[1].seed = 0x7654321u;
         for (auto& c : ch) c.numLines = 0;
+        for (auto& d : disp) d.store (-120.0f, std::memory_order_relaxed);
     }
 
     void setParams (const Params& p)
@@ -99,6 +101,11 @@ public:
     /** Takes effect at the start of the next process() call. */
     void setHold (bool h) { wantHold = h; }
     bool holding() const { return held; }
+
+    /** The frozen spectrum for a screen: kDisplayBands log-spaced bands from 50 Hz to 0.45 sr, in dB re 1 (power of one Hann-windowed frame of full-scale
+        sine = 0 dB; the sum over a band's bins), written when a hold engages (audio thread) and read from any thread; -120 until a hold has engaged. */
+    static constexpr int kDisplayBands = 48;
+    float displayDb (int i) const { return disp[(size_t) std::clamp (i, 0, kDisplayBands - 1)].load (std::memory_order_relaxed); }
     float envelope() const { return env; }
     int fftSize() const { return N; }
     int hopSize() const { return H; }
@@ -179,6 +186,7 @@ private:
     std::vector<std::int64_t> frameEnd;
     double cjR[kTaps + 2] = {}, cjI[kTaps + 2] = {};
     Chan ch[2];
+    std::atomic<float> disp[kDisplayBands];
     Smoothed levelSm;
     float levelGain = 1.0f, upStep = 0.001f, downStep = 0.001f, env = 0.0f;
     std::int64_t counter = 0, frameCount = 0, op = 0;
@@ -306,6 +314,7 @@ private:
             for (int k = 0; k < nb; ++k) c->P[(size_t) k] /= (float) K;
             buildLines (*c);
         }
+        publishDisplay();
         std::fill (olaL.begin(), olaL.end(), 0.0f);
         std::fill (olaR.begin(), olaR.end(), 0.0f);
         // the three frames before the first one, so that the first output sample is fully overlapped (phases backed up without jitter)
@@ -314,6 +323,20 @@ private:
         buildFrameInto (olaL.data(), olaR.data(), N - 1, op, 0);
         advance (true);
         synthPhase = 0;
+    }
+
+    /** Band levels of the mean capture power (both channels) for the screen: 48 log-spaced bands, 50 Hz .. 0.45 sr. */
+    void publishDisplay()
+    {
+        const double lo = 50.0, hi = 0.45 * sr, norm = 16.0 / ((double) N * (double) N); // a full-scale sine reads 0 dB (|X| = N/4 for a Hann frame)
+        for (int b = 0; b < kDisplayBands; ++b)
+        {
+            const double f0 = lo * std::pow (hi / lo, (double) b / kDisplayBands), f1 = lo * std::pow (hi / lo, (double) (b + 1) / kDisplayBands);
+            int k0 = std::max (1, (int) std::floor (f0 * N / sr)), k1 = std::min (nb - 1, std::max (k0, (int) std::floor (f1 * N / sr)));
+            double acc = 0.0;
+            for (int k = k0; k <= k1; ++k) acc += (double) ch[0].P[(size_t) k] + (double) ch[1].P[(size_t) k];
+            disp[(size_t) b].store ((float) std::max (-120.0, 10.0 * std::log10 (std::max (1.0e-12, acc * 0.5 * norm))), std::memory_order_relaxed);
+        }
     }
 
     /** Tonal lines first (kernel-shaped peaks), then one line per bin carrying what is left of the power spectrum. */

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DSP/Echo.h"
+#include "DSP/Freeze.h"
 #include "DSP/Heat.h"
 #include "DSP/Morph.h"
 #include <array>
@@ -96,6 +97,13 @@ public:
     /** What the Graph screen shows as a warning ("" = nothing to say). */
     juce::String getGraphMessage() const { return graphMessage; }
 
+    /** Freeze's screen readouts (any thread): the 48 band levels of the frozen spectrum in dB re full scale (-120 = nothing frozen), the repeat the
+        stutter is playing (-1 = idle) and the envelope of the hold (0..1). */
+    static constexpr int kFreezeBands = ptfx::SpectralFreeze::kDisplayBands;
+    float getFreezeBand (int i) const { return freeze.spectral().displayDb (i); }
+    int getFreezeRepeat() const { return freeze.stutter().repeatIndex(); }
+    float getFreezeEnvelope() const { return freeze.spectral().envelope(); }
+
     /** Echo's custom rhythm pattern (from the Rhythm editor). Message thread only. */
     void setEchoPattern (const ptfx::RhythmPattern& p);
     ptfx::RhythmPattern getEchoPattern() const;
@@ -138,6 +146,9 @@ private:
     ptfx::Plate plate;
     ptfx::Morph morph;
     ptfx::Tune tune;
+    ptfx::Freeze freeze;
+    int freezeKeys = 0;       // keys held (audio thread)
+    bool freezeStWas = false; // Stutter On at the last block (audio thread): its rising edge is the Hold trigger
     void loadGraphFromState();
     void writeGraphToState();
     void publishGraph(); // snapshot hand-over to the audio thread (message thread)

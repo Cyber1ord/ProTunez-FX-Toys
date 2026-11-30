@@ -128,5 +128,41 @@ int main (int argc, char** argv)
             juce::PNGImageFormat().writeImageToStream (img, os);
         }
     }
+    // Freeze holding a pink-ish noise with the stutter on (Task 15): the spectrum shows the frozen sound and the repeat row lights up
+    {
+        auto setp = [&] (const char* id, float v) { auto* q = proc.apvts.getParameter (id); q->setValueNotifyingHost (q->convertTo0to1 (v)); };
+        setp ("effect", (float) (int) ptfx::EffectId::freeze);
+        setp ("freeze_drift", 35.0f); setp ("freeze_st_on", 1.0f); setp ("freeze_st_trig", 1.0f); setp ("freeze_st_repeats", 16.0f); setp ("freeze_st_note", 5.0f);
+        juce::Random rnd (7);
+        juce::AudioBuffer<float> buf (2, 512);
+        juce::MidiBuffer midi;
+        float lp = 0.0f;
+        auto pump = [&] (int blocks)
+        {
+            for (int b = 0; b < blocks; ++b)
+            {
+                for (int i = 0; i < 512; ++i) { lp += 0.15f * ((rnd.nextFloat() * 2.0f - 1.0f) - lp); buf.setSample (0, i, lp * 1.5f); buf.setSample (1, i, lp * 1.5f); }
+                proc.processBlock (buf, midi);
+            }
+        };
+        pump (200);
+        setp ("freeze_on", 1.0f);
+        pump (100);
+        for (int tweak = 0; tweak < 2; ++tweak)
+        {
+            std::unique_ptr<juce::AudioProcessorEditor> ed (proc.createEditor());
+            ed->setSize (1000, 600);
+            std::function<void (juce::Component&)> go = [&] (juce::Component& c)
+            {
+                if (auto* v = dynamic_cast<ptfx::ui::EffectView*> (&c)) if (tweak) v->setTweakOpen (true);
+                for (auto* ch : c.getChildren()) go (*ch);
+            };
+            go (*ed);
+            auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 2.0f);
+            juce::FileOutputStream os (out.getChildFile (tweak ? "10-freeze-hold-tweak.png" : "10-freeze-hold.png"));
+            os.setPosition (0); os.truncate();
+            juce::PNGImageFormat().writeImageToStream (img, os);
+        }
+    }
     return 0;
 }

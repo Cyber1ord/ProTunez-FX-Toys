@@ -49,7 +49,7 @@ struct Fixture
 TEST_CASE ("Presets: each built effect has the five factory folders with at least two presets each")
 {
     Fixture f;
-    for (auto e : { EffectId::heat, EffectId::echo, EffectId::plate, EffectId::morph, EffectId::tune })
+    for (auto e : { EffectId::heat, EffectId::echo, EffectId::plate, EffectId::morph, EffectId::tune, EffectId::freeze })
     {
         auto cats = f.pm.categories (e);
         for (auto* c : { "Church Vocal", "Podcast Voice", "Choir", "Music", "Creative" })
@@ -583,7 +583,8 @@ TEST_CASE ("Parameters: every v0.5 ID keeps its range, default and choice list")
     REQUIRE (checked == 98);
     // Task 7 appends the 47 tune_ IDs after Voice Morph; nothing else crept in and the 98 keep their host positions.
     // Task 12 appends the 7 echo_x_ IDs after the tune_ ones (a separate function in the Layout, so no host index moves).
-    REQUIRE (pr.p.getParameters().size() == checked + 47 + 7);
+    // Task 15 appends the 17 freeze_ IDs after the echo_x_ ones (addFreezeParams runs after addEchoEngineParams, not right after addTuneParams: see the ledger).
+    REQUIRE (pr.p.getParameters().size() == checked + 47 + 7 + 17);
     int pos = 0;
     for (auto& g : golden::kParams)
         REQUIRE (juce::String (g.id) == dynamic_cast<juce::RangedAudioParameter*> (pr.p.getParameters()[pos++])->getParameterID());
@@ -591,6 +592,8 @@ TEST_CASE ("Parameters: every v0.5 ID keeps its range, default and choice list")
         REQUIRE (dynamic_cast<juce::RangedAudioParameter*> (pr.p.getParameters()[i])->getParameterID().startsWith ("tune_"));
     for (int i = checked + 47; i < checked + 47 + 7; ++i)
         REQUIRE (dynamic_cast<juce::RangedAudioParameter*> (pr.p.getParameters()[i])->getParameterID().startsWith ("echo_x_"));
+    for (int i = checked + 47 + 7; i < checked + 47 + 7 + 17; ++i)
+        REQUIRE (dynamic_cast<juce::RangedAudioParameter*> (pr.p.getParameters()[i])->getParameterID().startsWith ("freeze_"));
 }
 
 #if JUCE_LINUX
@@ -746,7 +749,7 @@ TEST_CASE ("Effect menu: Wider and Filter stay coming soon and keep their names"
     REQUIRE (! isBuilt (EffectId::wider));
     REQUIRE (! isBuilt (EffectId::filter));
     REQUIRE (isBuilt (EffectId::tune));     // built in v0.6 Task 7
-    REQUIRE (! isBuilt (EffectId::freeze)); // Task 15 flips these
+    REQUIRE (isBuilt (EffectId::freeze));   // built in v0.6 Task 15
     REQUIRE (juce::String (effectName (EffectId::wider)) == "Wider");
     REQUIRE (juce::String (effectName (EffectId::filter)) == "Filter");
 
@@ -760,7 +763,7 @@ TEST_CASE ("Effect menu: Wider and Filter stay coming soon and keep their names"
     for (int id = 1; id <= 10; ++id)
     {
         INFO ("menu item " << id);
-        const bool soon = id >= 5 && id != 9; // Wider, Filter, Crystal Echo, Space, Freeze (item 9 = Tune is built)
+        const bool soon = id >= 5 && id <= 8; // Wider, Filter, Crystal Echo, Space (item 9 = Tune and item 10 = Freeze are built)
         REQUIRE (box->isItemEnabled (id) == ! soon);
     }
 }
@@ -1657,4 +1660,224 @@ TEST_CASE ("Echo: the new presets load and play finite; the v0.5 presets are unc
     int echoGolden = 0;
     for (auto& g : golden::kPresets) if (g.effect == 1) { REQUIRE (juce::String (all[(size_t) echoGolden].name) == g.name); ++echoGolden; }
     REQUIRE (echoGolden == 10);
+}
+
+// ---------------------------------------------------------------- v0.6 Task 15: Freeze in the plug-in
+#include "../Source/Params/FreezeParams.h"
+
+namespace
+{
+/** Runs the processor block by block with a host that is playing at `bpm`; ppq0 is the position of sample 0. */
+juce::AudioBuffer<float> runHosted (Proc& pr, juce::AudioBuffer<float> buf, double bpm, double ppq0, bool playing, juce::MidiBuffer* midiAt = nullptr, int midiBlock = -1,
+                                    juce::MidiBuffer* midiAt2 = nullptr, int midiBlock2 = -1)
+{
+    FakePlayHead head;
+    pr.p.setPlayHead (&head);
+    const int B = 512;
+    for (int i = 0, bi = 0; i < buf.getNumSamples(); i += B, ++bi)
+    {
+        const int n = std::min (B, buf.getNumSamples() - i);
+        juce::AudioPlayHead::PositionInfo info;
+        info.setBpm (bpm); info.setPpqPosition (ppq0 + (double) i * bpm / (60.0 * 48000.0)); info.setTimeInSamples (i); info.setIsPlaying (playing);
+        head.pos = info;
+        juce::AudioBuffer<float> sub (buf.getArrayOfWritePointers(), 2, i, n);
+        juce::MidiBuffer empty;
+        juce::MidiBuffer& m = (bi == midiBlock && midiAt != nullptr) ? *midiAt : (bi == midiBlock2 && midiAt2 != nullptr) ? *midiAt2 : empty;
+        pr.p.processBlock (sub, m);
+    }
+    pr.p.setPlayHead (nullptr);
+    return buf;
+}
+} // namespace
+
+TEST_CASE ("Freeze: parameters reach the engine")
+{
+    Proc pr;
+    for (const char* id : { "freeze_on", "freeze_capture", "freeze_drift", "freeze_tone", "freeze_attack", "freeze_release", "freeze_level", "freeze_live",
+                            "freeze_st_on", "freeze_st_note", "freeze_st_trig", "freeze_st_repeats", "freeze_st_gate", "freeze_st_pitch", "freeze_st_decay",
+                            "freeze_st_reverse", "freeze_mix" })
+        REQUIRE (pr.p.apvts.getParameter (id) != nullptr);
+    {
+        const auto d = ptfx::params::readFreeze (pr.p.apvts); // defaults of the plan's table
+        REQUIRE (! d.hold);
+        REQUIRE (d.captureMs == Approx (250.0f).margin (0.5));
+        REQUIRE (d.drift == Approx (0.2f).margin (0.002));
+        REQUIRE (d.attackMs == Approx (80.0f).margin (0.5));
+        REQUIRE (d.releaseMs == Approx (400.0f).margin (0.5));
+        REQUIRE (d.live == Approx (1.0f).margin (0.002));
+        REQUIRE (d.mix == Approx (1.0f).margin (0.002));
+        REQUIRE (! d.stutter.on);
+        REQUIRE (d.stutter.note == 3);
+        REQUIRE (d.stutter.trig == Stutter::Trigger::hold);
+        REQUIRE (d.stutter.repeats == 8);
+        REQUIRE (d.stutter.gate == Approx (0.9f).margin (0.002));
+    }
+    pr.set ("freeze_on", 1.0f); pr.set ("freeze_capture", 600.0f); pr.set ("freeze_drift", 55.0f); pr.set ("freeze_tone", -3.5f);
+    pr.set ("freeze_attack", 300.0f); pr.set ("freeze_release", 1500.0f); pr.set ("freeze_level", -6.0f); pr.set ("freeze_live", 30.0f);
+    pr.set ("freeze_st_on", 1.0f); pr.set ("freeze_st_note", 5.0f); pr.set ("freeze_st_trig", 4.0f); pr.set ("freeze_st_repeats", 12.0f);
+    pr.set ("freeze_st_gate", 60.0f); pr.set ("freeze_st_pitch", -7.0f); pr.set ("freeze_st_decay", 3.0f); pr.set ("freeze_st_reverse", 1.0f);
+    pr.set ("freeze_mix", 40.0f);
+    const auto t = ptfx::params::readFreeze (pr.p.apvts);
+    REQUIRE (t.hold);
+    REQUIRE (t.captureMs == Approx (600.0f).margin (1.0));
+    REQUIRE (t.drift == Approx (0.55f).margin (0.002));
+    REQUIRE (t.toneDbPerOct == Approx (-3.5f).margin (0.06));
+    REQUIRE (t.attackMs == Approx (300.0f).margin (1.0));
+    REQUIRE (t.releaseMs == Approx (1500.0f).margin (2.0));
+    REQUIRE (t.levelDb == Approx (-6.0f).margin (0.06));
+    REQUIRE (t.live == Approx (0.3f).margin (0.002));
+    REQUIRE (t.stutter.on);
+    REQUIRE (t.stutter.note == 5);
+    REQUIRE (t.stutter.trig == Stutter::Trigger::midi);
+    REQUIRE (t.stutter.repeats == 12);
+    REQUIRE (t.stutter.gate == Approx (0.6f).margin (0.002));
+    REQUIRE (t.stutter.glideSt == Approx (-7.0f).margin (0.06));
+    REQUIRE (t.stutter.decayDb == Approx (3.0f).margin (0.06));
+    REQUIRE (t.stutter.reverse);
+    REQUIRE (t.mix == Approx (0.4f).margin (0.002));
+    REQUIRE (ptfx::isBuilt (EffectId::freeze));
+    ui::Header h (pr.p);
+    juce::ComboBox* box = nullptr;
+    for (auto* ch : h.getChildren())
+        if (auto* cb = dynamic_cast<juce::ComboBox*> (ch)) box = cb;
+    REQUIRE (box != nullptr);
+    REQUIRE (box->isItemEnabled (10));
+    // and they reach the running engine: Freeze on, mix 100, hold: a tone keeps sounding after the input stops
+    Proc q;
+    q.set ("effect", 9.0f);
+    q.set ("freeze_attack", 5.0f);
+    q.silence (24000);
+    q.run (sineBuffer (48000.0, 440.0f, 0.3f, 24000));
+    q.set ("freeze_on", 1.0f);
+    juce::AudioBuffer<float> gone (2, 48000);
+    gone.clear();
+    auto tail = q.run (gone);
+    float pk = 0.0f;
+    for (int i = 24000; i < 48000; ++i) pk = std::max (pk, std::fabs (tail.getSample (0, i)));
+    REQUIRE (pk > 0.02f); // the hold keeps sounding with the input gone
+}
+
+TEST_CASE ("Freeze: latency is 1088 at 48 kHz and lines up with the shared latency")
+{
+    { Proc probe; REQUIRE (probe.p.apvts.getParameter ("freeze_mix") != nullptr); }
+    for (double sr : { 44100.0, 48000.0, 96000.0 })
+    {
+        Proc pr (sr);
+        pr.set ("effect", 9.0f);
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            pr.set ("freeze_mix", pass == 0 ? 0.0f : 100.0f); // Mix 0, then the defaults
+            pr.silence ((int) sr);
+            REQUIRE (pr.p.getLatencySamples() == ProTunezFXToysProcessor::latencyFor (sr));
+            REQUIRE (impulseArrival (pr) == pr.p.getLatencySamples());
+        }
+    }
+}
+
+TEST_CASE ("Freeze: every factory preset loads and plays finite")
+{
+    Proc pr;
+    REQUIRE (pr.p.apvts.getParameter ("freeze_mix") != nullptr);
+    pr.set ("effect", 9.0f);
+    REQUIRE (factoryPresets (EffectId::freeze).size() == 10);
+    for (const auto& fp : factoryPresets (EffectId::freeze))
+    {
+        pr.p.presets.load (EffectId::freeze, fp.category, fp.name);
+        pr.set ("freeze_on", 1.0f);
+        auto out = pr.run (sineBuffer (48000.0, 220.0f, 0.3f, 48000));
+        INFO (fp.name);
+        REQUIRE (allFiniteBuf (out));
+        REQUIRE (peakOf (out) < 4.0f);
+    }
+}
+
+TEST_CASE ("Freeze: a stutter in the plug-in sounds on the host grid")
+{
+    { Proc probe; REQUIRE (probe.p.apvts.getParameter ("freeze_st_on") != nullptr); }
+    for (double sr : { 48000.0 })
+    {
+        Proc pr (sr);
+        pr.set ("effect", 9.0f);
+        pr.silence (48000);
+        pr.set ("freeze_st_on", 1.0f); pr.set ("freeze_st_note", 3.0f); pr.set ("freeze_st_trig", 1.0f); // 1/16, Every bar
+        pr.set ("freeze_st_repeats", 4.0f); pr.set ("freeze_st_decay", 0.0f); pr.set ("freeze_st_gate", 100.0f);
+        const int L = pr.p.getLatencySamples();
+        const double bpm = 120.0, ppq0 = 0.1;
+        const int grid = (int) std::lround ((4.0 - ppq0) / bpm * 60.0 * sr); // first bar line after the start: 93600
+        const int S = (int) std::lround (0.25 * 60.0 / bpm * sr);              // 1/16 note: 6000
+        const int total = grid + 3 * S + L + 4096;
+        auto build = [&] (bool play)
+        {
+            juce::AudioBuffer<float> b (2, total);
+            b.clear();
+            b.setSample (0, grid + 200, 1.0f); b.setSample (1, grid + 200, 1.0f);   // an impulse in the slice that starts on the grid
+            return b;
+        };
+        auto out = runHosted (pr, build (true), bpm, ppq0, true);
+        auto peakAt = [&] (int centre) { float v = 0.0f; int at = centre; for (int i = centre - 40; i <= centre + 40; ++i) if (std::fabs (out.getSample (0, i)) > v) { v = std::fabs (out.getSample (0, i)); at = i; } return std::pair<int, float> { at, v }; };
+        const auto live = peakAt (grid + 200 + L);
+        REQUIRE (live.first == grid + 200 + L);
+        REQUIRE (live.second > 0.9f);
+        const auto rep1 = peakAt (grid + S + 200 + L);
+        INFO ("first repeat at " << rep1.first << " wanted " << grid + S + 200 + L);
+        REQUIRE (std::abs (rep1.first - (grid + S + 200 + L)) <= 1);
+        REQUIRE (rep1.second > 0.9f);
+        const auto rep2 = peakAt (grid + 2 * S + 200 + L);
+        REQUIRE (std::abs (rep2.first - (grid + 2 * S + 200 + L)) <= 1);
+        // nothing sounds before the grid (the impulse is the only content)
+        float early = 0.0f;
+        for (int i = 0; i < grid + L - 100; ++i) early = std::max (early, std::fabs (out.getSample (0, i)));
+        REQUIRE (early < 1e-6f);
+        // and with the transport stopped nothing repeats: the bar trigger waits (Ruling 20)
+        Proc st (sr);
+        st.set ("effect", 9.0f);
+        st.silence (48000);
+        st.set ("freeze_st_on", 1.0f); st.set ("freeze_st_note", 3.0f); st.set ("freeze_st_trig", 1.0f); st.set ("freeze_st_repeats", 4.0f);
+        auto still = runHosted (st, build (false), bpm, ppq0, false);
+        float rep = 0.0f;
+        for (int i = grid + S + 100 + L; i < grid + S + 400 + L; ++i) rep = std::max (rep, std::fabs (still.getSample (0, i)));
+        REQUIRE (rep < 1e-6f);
+    }
+}
+
+TEST_CASE ("Freeze: a MIDI key starts a stutter and its release stops it")
+{
+    Proc pr;
+    REQUIRE (pr.p.apvts.getParameter ("freeze_st_on") != nullptr);
+    pr.set ("effect", 9.0f);
+    pr.silence (48000);
+    pr.set ("freeze_st_on", 1.0f); pr.set ("freeze_st_note", 3.0f); pr.set ("freeze_st_trig", 4.0f); // 1/16, MIDI
+    pr.set ("freeze_st_repeats", 32.0f); pr.set ("freeze_st_gate", 100.0f);
+    const int L = pr.p.getLatencySamples();
+    const int total = 512 * 60;
+    juce::AudioBuffer<float> in (2, total);
+    juce::Random rnd (99);
+    for (int i = 0; i < total; ++i) { const float v = 0.5f * (rnd.nextFloat() * 2.0f - 1.0f); in.setSample (0, i, v); in.setSample (1, i, v); }
+    juce::MidiBuffer on, off;
+    on.addEvent (juce::MidiMessage::noteOn (1, 60, (juce::uint8) 100), 0);
+    off.addEvent (juce::MidiMessage::noteOff (1, 60), 0);
+    const int onBlock = 4, offBlock = 40;
+    auto out = runHosted (pr, in, 120.0, 0.0, true, &on, onBlock, &off, offBlock);
+    auto diffRms = [&] (int from, int to) // output against the plain delayed input
+    {
+        double acc = 0.0;
+        for (int i = from; i < to; ++i) { const double d = out.getSample (0, i) - (i - L >= 0 ? in.getSample (0, i - L) : 0.0f); acc += d * d; }
+        return std::sqrt (acc / (double) (to - from));
+    };
+    const int S = 6000, t0 = onBlock * 512, t1 = offBlock * 512;
+    REQUIRE (diffRms (L + 1000, t0 + L) < 1e-6);                    // before the key: the input, exactly
+    REQUIRE (diffRms (t0 + L + S + 500, t0 + L + S + 3000) > 0.1);  // the first repeat plays the slice again
+    double rep = 0.0;                                               // repeat 2 equals repeat 1 (a copy of the same slice)
+    for (int i = t0 + L + 2 * S + 500; i < t0 + L + 2 * S + 3000; ++i) rep = std::max (rep, (double) std::fabs (out.getSample (0, i) - out.getSample (0, i - S)));
+    REQUIRE (rep < 1e-3);
+    REQUIRE (diffRms (t1 + L + 400, total - 1) < 1e-6);            // the key is up: the input again
+    // control: without the release the stutter would still be repeating
+    Proc c;
+    c.set ("effect", 9.0f);
+    c.silence (48000);
+    c.set ("freeze_st_on", 1.0f); c.set ("freeze_st_note", 3.0f); c.set ("freeze_st_trig", 4.0f); c.set ("freeze_st_repeats", 32.0f); c.set ("freeze_st_gate", 100.0f);
+    auto held = runHosted (c, in, 120.0, 0.0, true, &on, onBlock);
+    double acc = 0.0;
+    for (int i = t1 + L + 400; i < total - 1; ++i) { const double d = held.getSample (0, i) - in.getSample (0, i - L); acc += d * d; }
+    REQUIRE (std::sqrt (acc / (double) (total - 1 - t1 - L - 400)) > 0.1);
 }

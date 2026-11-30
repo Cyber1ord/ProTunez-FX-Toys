@@ -39,7 +39,8 @@ Effect* ProTunezFXToysProcessor::engine (EffectId e)
         case EffectId::plate: return &plate;
         case EffectId::morph: return &morph;
         case EffectId::tune:  return &tune;
-        case EffectId::wider: case EffectId::filter: case EffectId::crystal: case EffectId::space: case EffectId::freeze:
+        case EffectId::freeze: return &freeze;
+        case EffectId::wider: case EffectId::filter: case EffectId::crystal: case EffectId::space:
         default:              return nullptr; // not built yet: passes audio through
     }
 }
@@ -50,6 +51,18 @@ void ProTunezFXToysProcessor::forEachMidiEngine (const juce::MidiMessage& m)
     if (m.isNoteOn()) tune.noteOn (m.getNoteNumber());
     else if (m.isNoteOff()) tune.noteOff (m.getNoteNumber());
     else if (m.isAllNotesOff() || m.isAllSoundOff()) tune.allNotesOff();
+
+    // Freeze: with the MIDI trigger the first key down starts a stutter and the last key up lets it go (Ruling 14 grid, Ruling 20 free grid).
+    // Only while Freeze runs, so a key pressed in another effect cannot start a stutter when the menu comes round to Freeze.
+    if (m.isNoteOn())
+    {
+        if (freezeKeys++ == 0 && getRunningEffect() == EffectId::freeze && params::geti (apvts, "freeze_st_trig") == (int) Stutter::Trigger::midi) freeze.stutterPress();
+    }
+    else if (m.isNoteOff())
+    {
+        if (freezeKeys > 0 && --freezeKeys == 0) freeze.stutterRelease();
+    }
+    else if (m.isAllNotesOff() || m.isAllSoundOff()) { freezeKeys = 0; freeze.stutterRelease(); }
 }
 
 float ProTunezFXToysProcessor::getMeter() const
@@ -74,7 +87,8 @@ void ProTunezFXToysProcessor::pushParams (EffectId e)
             tune.setParams (tp);
             break;
         }
-        case EffectId::wider: case EffectId::filter: case EffectId::crystal: case EffectId::space: case EffectId::freeze:
+        case EffectId::freeze: freeze.setParams (params::readFreeze (apvts)); break;
+        case EffectId::wider: case EffectId::filter: case EffectId::crystal: case EffectId::space:
         default: break;
     }
 }
@@ -177,6 +191,12 @@ void ProTunezFXToysProcessor::processBlock (juce::AudioBuffer<float>& buffer, ju
     inPeak.store (std::max (pin, inPeak.load() * 0.9f));
 
     pushParams (getRunningEffect());
+    {
+        // Trigger Hold: Stutter On going up starts a stutter (it runs its repeats and lets go). Not tracked while another effect runs.
+        const bool stOn = getRunningEffect() == EffectId::freeze && params::getb (apvts, "freeze_st_on");
+        if (stOn && ! freezeStWas && params::geti (apvts, "freeze_st_trig") == (int) Stutter::Trigger::hold) freeze.stutterPress();
+        freezeStWas = stOn;
+    }
     for (int done = 0; done < n; done += kChunk) processChunk (l + done, r + done, std::min (kChunk, n - done));
 
     float pout = 0.0f;

@@ -108,6 +108,21 @@ const std::vector<FactoryPreset> tune = {
                                     { "tune_h1_on", 1 }, { "tune_h1_int", 12 }, { "tune_h1_level", -8 }, { "tune_h2_on", 1 }, { "tune_h2_int", -12 }, { "tune_h2_level", -8 } } },
 };
 
+// freeze_st_note: 0 1/4 .. 3 1/16 (default) .. 6 1/64 · freeze_st_trig: 0 Hold (Stutter On starts it), 1 Every bar, 2 Every 2 bars, 3 Every 4 bars, 4 MIDI.
+// None of these switches the hold on (freeze_on): the FREEZE button is played live.
+const std::vector<FactoryPreset> freeze = {
+    { "Church Vocal", "Pad From Last Word", { { "freeze_capture", 500 }, { "freeze_drift", 35 }, { "freeze_tone", -1.5f }, { "freeze_attack", 400 }, { "freeze_release", 2000 }, { "freeze_live", 20 }, { "freeze_mix", 80 } } },
+    { "Church Vocal", "Gentle Hold", { { "freeze_capture", 300 }, { "freeze_drift", 25 }, { "freeze_attack", 250 }, { "freeze_release", 1000 }, { "freeze_level", -6 }, { "freeze_mix", 50 } } },
+    { "Podcast Voice", "Stinger Stutter", { { "freeze_st_on", 1 }, { "freeze_st_note", 5 }, { "freeze_st_trig", 1 }, { "freeze_st_repeats", 4 }, { "freeze_st_gate", 70 }, { "freeze_st_decay", 3 } } },
+    { "Podcast Voice", "Freeze Bed", { { "freeze_capture", 800 }, { "freeze_drift", 20 }, { "freeze_tone", -3 }, { "freeze_attack", 600 }, { "freeze_release", 1500 }, { "freeze_level", -12 }, { "freeze_mix", 40 } } },
+    { "Choir", "Choir Pad Hold", { { "freeze_capture", 1000 }, { "freeze_drift", 40 }, { "freeze_attack", 500 }, { "freeze_release", 3000 }, { "freeze_level", -3 }, { "freeze_live", 60 }, { "freeze_mix", 70 } } },
+    { "Choir", "Swell Hold", { { "freeze_capture", 600 }, { "freeze_drift", 25 }, { "freeze_tone", 1 }, { "freeze_attack", 1500 }, { "freeze_release", 2500 }, { "freeze_mix", 60 } } },
+    { "Music", "1/16 Build", { { "freeze_st_on", 1 }, { "freeze_st_note", 3 }, { "freeze_st_trig", 0 }, { "freeze_st_repeats", 16 }, { "freeze_st_gate", 85 }, { "freeze_st_pitch", 12 } } },
+    { "Music", "Tape-Stop Stutter", { { "freeze_st_on", 1 }, { "freeze_st_note", 1 }, { "freeze_st_trig", 2 }, { "freeze_st_repeats", 6 }, { "freeze_st_gate", 95 }, { "freeze_st_pitch", -24 }, { "freeze_st_decay", 1.5f } } },
+    { "Creative", "Glitch Reverse", { { "freeze_st_on", 1 }, { "freeze_st_note", 5 }, { "freeze_st_trig", 1 }, { "freeze_st_repeats", 8 }, { "freeze_st_gate", 60 }, { "freeze_st_decay", 2 }, { "freeze_st_reverse", 1 } } },
+    { "Creative", "Endless Shimmer", { { "freeze_capture", 1500 }, { "freeze_drift", 80 }, { "freeze_tone", 2 }, { "freeze_attack", 1200 }, { "freeze_release", 4000 }, { "freeze_live", 30 }, { "freeze_mix", 80 } } },
+};
+
 const std::vector<FactoryPreset> none;
 } // namespace
 
@@ -120,7 +135,8 @@ const std::vector<FactoryPreset>& factoryPresets (EffectId e)
         case EffectId::plate: return plate;
         case EffectId::morph: return morph;
         case EffectId::tune:  return tune;
-        case EffectId::wider: case EffectId::filter: case EffectId::crystal: case EffectId::space: case EffectId::freeze:
+        case EffectId::freeze: return freeze;
+        case EffectId::wider: case EffectId::filter: case EffectId::crystal: case EffectId::space:
         default:              return none;
     }
 }
