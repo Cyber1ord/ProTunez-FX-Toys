@@ -79,6 +79,12 @@ public:
     int graphNotesDropped() const { return graphDropped; }
     /** Capture hops lost because the 2^18-hop ring or the capture list overflowed. */
     int graphCaptureDropped() const { return (int) (tune.pitchLog().dropped() + captureLost); }
+    /** True in the standalone app, which has no host timeline: Graph is off and Auto processing is used. */
+    bool isStandalone() const { return wrapperType == wrapperType_Standalone; }
+    /** The session rate set by prepareToPlay (the Graph screen's time axis). */
+    double getSessionRate() const { return sr; }
+    /** Counts changes of the graph (the screen reloads when it moves). */
+    std::uint64_t graphVersion() const { return graphVer.load(); }
     /** What the Graph screen shows as a warning ("" = nothing to say). */
     juce::String getGraphMessage() const { return graphMessage; }
 
@@ -126,6 +132,9 @@ private:
     ptfx::Tune tune;
     void loadGraphFromState();
     void writeGraphToState();
+    void publishGraph(); // snapshot hand-over to the audio thread (message thread)
+    ptfx::SnapshotHandover graphHandover;
+    std::atomic<std::uint64_t> graphVer { 0 };
     std::vector<ptfx::GraphNote> graphNotes;
     double graphSr = 0.0;
     int graphDropped = 0;

@@ -1,7 +1,8 @@
 // Tune screen (pitch correction and harmony): cents meter, correction knobs, four harmony voice strips, Tweak panel.
-// Graph mode's editor arrives in a later task; the AUTO / GRAPH switch already writes tune_mode.
+// AUTO / GRAPH switch: Graph shows the note-block editor (TuneGraphView) in place of the meter and the correction knobs.
 #include "../Params/TuneParams.h"
 #include "EffectView.h"
+#include "TuneGraphView.h"
 #include <algorithm>
 #include <array>
 #include <tuple>
@@ -75,7 +76,7 @@ private:
 };
 } // namespace
 
-class TuneView : public EffectView
+class TuneView : public EffectView, private juce::Timer
 {
 public:
     explicit TuneView (ProTunezFXToysProcessor& p) : EffectView (p, EffectId::tune),
@@ -83,7 +84,8 @@ public:
         heldLed ([&p] { return heldText (p); }, accent (EffectId::tune), 12.0f),
         meter (p, accent (EffectId::tune))
     {
-        segments ("tune_mode", { "AUTO", "GRAPH" }, 40, 68, 80);
+        modeSeg = &segments ("tune_mode", { "AUTO", "GRAPH" }, 40, 68, 80);
+        modeSeg->onChange = [this] (int) { updateMode(); };
         toggle ("tune_correct", "CORRECT", 210, 68, 90);
         tweakButton (880, 68, 70);
 
@@ -91,13 +93,19 @@ public:
         meter.setBounds (56, 122, 268, 120);
         addAndMakeVisible (pitchLed);
         pitchLed.setBounds (60, 250, 260, 34);
-        choice ("tune_key", 60, 300, 110);
-        choice ("tune_scale", 180, 300, 140);
+        keyBox = &choice ("tune_key", 60, 300, 110);
+        scaleBox = &choice ("tune_scale", 180, 300, 140);
 
-        knob ("tune_speed", "Speed", 420, 170, 96).setValueFormatter ([] (float v) { return juce::String ((int) std::lround (v)) + " ms"; });
-        knob ("tune_natural", "Natural", 550, 170, 96);
-        knob ("tune_tol", "Tolerance", 420, 288, 72).setValueFormatter ([] (float v) { return juce::String ((int) std::lround (v)) + u8 (" \xc2\xa2"); });
-        knob ("tune_throat", "Throat", 550, 288, 84).setValueFormatter ([] (float v) { return juce::String (v, 1) + " %"; });
+        knobs[0] = &knob ("tune_speed", "Speed", 420, 170, 96);
+        knobs[0]->setValueFormatter ([] (float v) { return juce::String ((int) std::lround (v)) + " ms"; });
+        knobs[1] = &knob ("tune_natural", "Natural", 550, 170, 96);
+        knobs[2] = &knob ("tune_tol", "Tolerance", 420, 288, 72);
+        knobs[2]->setValueFormatter ([] (float v) { return juce::String ((int) std::lround (v)) + u8 (" \xc2\xa2"); });
+        knobs[3] = &knob ("tune_throat", "Throat", 550, 288, 84);
+        knobs[3]->setValueFormatter ([] (float v) { return juce::String (v, 1) + " %"; });
+        graph = std::make_unique<TuneGraphView> (p);
+        addChildComponent (*graph);
+        graph->setBounds (46, 112, 568, 198);
 
         segments ("tune_hsource", { "SCALE", "CHORD", "NOTES", "FIXED" }, 652, 104, 72);
         for (int k = 0; k < 4; ++k)
@@ -122,6 +130,8 @@ public:
         knob ("tune_lead", "", 790, 332, 34);
         knob ("tune_mix", "", 880, 332, 34);
 
+        updateMode();
+        startTimerHz (10);
         tweakHeight = 170;
         for (int i = 0; i < 12; ++i)
             toggle ("tune_n" + juce::String (i), noteName (60 + i).dropLastCharacters (1), 14 + i * 40, 36, 38, &tweak);
@@ -163,8 +173,12 @@ public:
 
     void paintOverlay (juce::Graphics& g) override
     {
-        groupBox (g, { 40, 96, 300, 270 }, "PITCH");
-        groupBox (g, { 360, 96, 260, 270 }, "CORRECTION");
+        if (graphMode) groupBox (g, { 40, 96, 580, 270 });
+        else
+        {
+            groupBox (g, { 40, 96, 300, 270 }, "PITCH");
+            groupBox (g, { 360, 96, 260, 270 }, "CORRECTION");
+        }
         groupBox (g, { 640, 96, 320, 270 }, "HARMONY");
         g.setFont (font (9.0f, true));
         g.setColour (col::dim);
@@ -180,6 +194,28 @@ public:
     }
 
 private:
+    /** AUTO shows the meter and the correction knobs; GRAPH shows the note-block editor, with Key / Scale (for SNAP ALL) and Throat kept. */
+    void updateMode()
+    {
+        const bool g = params::geti (state, "tune_mode") == 1;
+        if (g == graphMode && applied) return;
+        graphMode = g;
+        applied = true;
+        graph->setVisible (g);
+        meter.setVisible (! g);
+        pitchLed.setVisible (! g);
+        knobs[0]->setVisible (! g);
+        knobs[1]->setVisible (! g);
+        knobs[2]->setVisible (! g);
+        keyBox->setBounds (60, g ? 322 : 300, 110, 26);
+        scaleBox->setBounds (180, g ? 322 : 300, 140, 26);
+        if (g) knobs[3]->place (570, 320, 28);
+        else knobs[3]->place (550, 288, 84);
+        modeSeg->setEnabled (! proc.isStandalone());
+        repaint();
+    }
+    void timerCallback() override { updateMode(); }
+
     void stepInterval (const juce::String& id, int dir)
     {
         if (auto* p = state.getParameter (id))
@@ -236,6 +272,11 @@ private:
 
     Led pitchLed, heldLed;
     CentsMeter meter;
+    Segments* modeSeg = nullptr;
+    Choice *keyBox = nullptr, *scaleBox = nullptr;
+    Knob* knobs[4] {};
+    std::unique_ptr<TuneGraphView> graph;
+    bool graphMode = false, applied = false;
     juce::OwnedArray<Led> leds;
     juce::OwnedArray<juce::Label> labels;
     juce::OwnedArray<juce::TextButton> arrows;

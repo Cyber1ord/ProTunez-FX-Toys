@@ -1266,3 +1266,225 @@ TEST_CASE ("Tune graph: the note list is capped at 4096 and the capture ring at 
     REQUIRE (lg.drain (out.data(), 1 << 18) == (1 << 18));
     REQUIRE (out[0].host == 5000);
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Task 9: Graph mode playback of edited notes
+// ---------------------------------------------------------------------------------------------------------------------
+namespace
+{
+constexpr std::int64_t kGBase = 1000000;
+
+/** Runs `in` through a Tune (512-sample blocks, the transport moving with the audio from `base`). */
+Stereo graphRun (Tune::Params p, const Stereo& in, const GraphSnapshot* snap, std::int64_t base, bool playing, bool capture, std::vector<PitchPoint>* log = nullptr)
+{
+    constexpr double sr = 48000.0;
+    Tune t;
+    t.setParams (p);
+    t.prepare (sr, 512);
+    t.setGraph (snap);
+    t.setCapture (capture);
+    Stereo s = in;
+    const int n = (int) s.l.size();
+    for (int i = 0; i < n; i += 512)
+    {
+        Transport tr;
+        tr.playing = playing;
+        tr.timeInSamples = base + i;
+        t.setTransport (tr);
+        t.process (s.l.data() + i, s.r.data() + i, std::min (512, n - i));
+    }
+    if (log != nullptr)
+    {
+        log->assign (4000, PitchPoint {});
+        log->resize ((size_t) t.pitchLog().drain (log->data(), 4000));
+    }
+    return s;
+}
+
+std::vector<GraphNote> trackTake (const Stereo& in)
+{
+    std::vector<PitchPoint> log;
+    graphRun (Tune::Params {}, in, nullptr, kGBase, true, true, &log);
+    return segmentNotes (log.data(), (int) log.size(), 48000.0);
+}
+
+Stereo graphPlay (const Stereo& in, const std::vector<GraphNote>& notes, bool playing = true, std::int64_t base = kGBase, Tune::Params p = {})
+{
+    GraphSnapshot snap;
+    snap.set (notes);
+    p.mode = 1;
+    return graphRun (p, in, &snap, base, playing, false);
+}
+
+float worstVsDelayed (const Stereo& out, const Stereo& in, size_t from, size_t to, size_t lat)
+{
+    float w = 0.0f;
+    for (size_t i = from; i < to; ++i) w = std::max (w, std::fabs (out.l[i + lat] - in.l[i]));
+    return w;
+}
+
+double midiHzG (double m) { return 440.0 * std::pow (2.0, (m - 69.0) / 12.0); }
+
+Stereo threeNotes() { return steppedVowel ({ { 1.0, (float) midiHzG (57) }, { 2.0, (float) midiHzG (60) }, { 3.0, (float) midiHzG (55) } }, 48000.0, 400.0, 1200.0); }
+} // namespace
+
+TEST_CASE ("Tune graph: a note dragged up 1 semitone plays 1 semitone higher in that note only")
+{
+    const double sr = 48000.0;
+    const auto in = threeNotes();
+    auto notes = trackTake (in);
+    REQUIRE (notes.size() == 3);
+    notes[1].targetMidi += 1.0f;
+    const auto out = graphPlay (in, notes);
+    const size_t lat = (size_t) VoiceCore::latencyFor (sr);
+    const size_t s1 = (size_t) (notes[1].start - kGBase), e1 = (size_t) (notes[1].end - kGBase);
+    const auto st = centsStat (out.l, sr, s1 + at (0.35) + lat, e1 - at (0.1) + lat, midiHzG (61));
+    const float w1 = worstVsDelayed (out, in, at (0.3), s1 - at (0.1), lat);
+    const float w3 = worstVsDelayed (out, in, e1 + at (0.55), at (2.9), lat); // Ruling (Task 9): the release of an edit takes ~0.45 s to be exact again
+    INFO ("note 2: frames " << st.n << " mean " << st.mean << " worst " << st.worst << " cents; untouched worst " << w1 << " / " << w3);
+    REQUIRE (st.n > 10);
+    REQUIRE (std::fabs (st.mean) < 3.0);
+    REQUIRE (w1 < 1.0e-6f);
+    REQUIRE (w3 < 1.0e-6f);
+}
+
+TEST_CASE ("Tune graph: per-note Speed and Keep vibrato apply")
+{
+    const double sr = 48000.0;
+    const auto in = vibratoVowel (96000, (float) midiHzG (57), 30.0, 5.5, sr);
+    auto notes = trackTake (in);
+    REQUIRE (notes.size() == 1);
+    const size_t lat = (size_t) VoiceCore::latencyFor (sr);
+    auto depthOf = [&] (float keep)
+    {
+        auto n = notes;
+        n[0].targetMidi += 0.3f;
+        n[0].speedMs = 0.0f;
+        n[0].keepVibrato = keep;
+        const auto out = graphPlay (in, n);
+        std::vector<double> c;
+        for (const auto& f : yinTrack (out.l, sr, at (0.6) + lat, at (1.9), 512)) c.push_back (centsOf (f.hz, midiHzG (57)));
+        double mean = 0.0;
+        for (double x : c) mean += x;
+        mean /= (double) c.size();
+        double var = 0.0;
+        for (double x : c) var += (x - mean) * (x - mean);
+        return std::sqrt (2.0) * std::sqrt (var / (double) c.size());
+    };
+    const double kept = depthOf (1.0f), gone = depthOf (0.0f);
+    INFO ("input depth 30 cents; Keep 100 %: " << kept << ", Keep 0 %: " << gone);
+    REQUIRE (std::fabs (kept - 30.0) < 4.5);
+    REQUIRE (gone < 10.0);
+}
+
+TEST_CASE ("Tune graph: transitions between edited notes glide without clicks")
+{
+    const double sr = 48000.0;
+    const auto in = threeNotes();
+    auto notes = trackTake (in);
+    REQUIRE (notes.size() == 3);
+    notes[0].targetMidi += 2.0f;
+    notes[1].targetMidi -= 3.0f;
+    notes[2].targetMidi += 1.0f;
+    const auto out = graphPlay (in, notes);
+    const float stepIn = maxStep (in.l), stepOut = maxStep (out.l);
+    const size_t lat = (size_t) VoiceCore::latencyFor (48000.0);
+    const auto up2 = centsStat (out.l, sr, at (0.4) + lat, at (0.8) + lat, midiHzG (59)); // the edits really happened (note 1 is +2 st)
+    INFO ("max step in " << stepIn << " out " << stepOut << " peak " << peak (out.l) << "; note 1 mean " << up2.mean << " cents re +2 st");
+    REQUIRE (up2.n > 5);
+    REQUIRE (std::fabs (up2.mean) < 6.0);
+    REQUIRE (stepOut < 2.0f * stepIn + 0.02f);
+    REQUIRE (peak (out.l) < 1.0f);
+    REQUIRE (allFinite (out));
+}
+
+TEST_CASE ("Tune graph: with the transport stopped or outside every note the voice passes unchanged")
+{
+    const double sr = 48000.0;
+    const auto in = vowel (96000, (float) (kD3 * std::pow (2.0, 30.0 / 1200.0)), sr); // 30 cents sharp: Auto would correct it
+    auto notes = trackTake (in);
+    REQUIRE (notes.size() == 1);
+    notes[0].targetMidi += 1.0f;
+    const size_t lat = (size_t) VoiceCore::latencyFor (sr);
+    const auto stopped = graphPlay (in, notes, false);
+    const auto elsewhere = graphPlay (in, notes, true, kGBase + 20 * 48000);
+    const auto autoOut = tuneThrough (tuneP(), in);
+    const float ws = worstVsDelayed (stopped, in, 0, in.l.size() - lat, lat), we = worstVsDelayed (elsewhere, in, 0, in.l.size() - lat, lat);
+    const float wa = worstVsDelayed (autoOut, in, at (0.5), in.l.size() - lat, lat);
+    INFO ("stopped " << ws << ", outside every note " << we << "; the Auto path would differ by " << wa);
+    REQUIRE (ws < 1.0e-6f);
+    REQUIRE (we < 1.0e-6f);
+    REQUIRE (wa > 1.0e-3f);
+}
+
+TEST_CASE ("Tune graph: GraphEditor edits, 32-step undo and SNAP ALL")
+{
+    std::vector<GraphNote> v;
+    for (int i = 0; i < 3; ++i) v.push_back ({ 1000 + 5000LL * i, 5000 + 5000LL * i, 60.3f + (float) i, 60.3f + (float) i, 25.0f, 1.0f });
+    GraphEditor ed;
+    ed.load (v);
+    REQUIRE (ed.notes().size() == 3);
+    REQUIRE_FALSE (ed.canUndo());
+    // split: two notes whose union is the original; join: back to the original
+    REQUIRE (ed.split (2500));
+    REQUIRE (ed.notes().size() == 4);
+    REQUIRE (ed.notes()[0].start == 1000);
+    REQUIRE (ed.notes()[0].end == 2500);
+    REQUIRE (ed.notes()[1].start == 2500);
+    REQUIRE (ed.notes()[1].end == 5000);
+    REQUIRE_FALSE (ed.split (999999));
+    REQUIRE (ed.join (0));
+    REQUIRE (ed.notes().size() == 3);
+    for (size_t i = 0; i < 3; ++i)
+    {
+        REQUIRE (ed.notes()[i].start == v[i].start);
+        REQUIRE (ed.notes()[i].end == v[i].end);
+        REQUIRE (ed.notes()[i].targetMidi == v[i].targetMidi);
+    }
+    // snap in D minor: D E F G A Bb C
+    const unsigned dMinor = Tune::scaleMask (2, Tune::Scale::minor, 0);
+    ed.snapAll (dMinor);
+    for (const auto& n : ed.notes())
+    {
+        REQUIRE (n.targetMidi == std::round (n.targetMidi));
+        REQUIRE ((dMinor & (1u << (((int) n.targetMidi % 12 + 12) % 12))) != 0);
+    }
+    REQUIRE (ed.notes()[0].targetMidi == 60.0f); // 60.3 -> C
+    // 33 edits, then 32 undos give the state after edit 1
+    GraphEditor e2;
+    e2.load (v);
+    std::vector<GraphNote> afterFirst;
+    for (int k = 1; k <= 33; ++k)
+    {
+        e2.beginEdit();
+        e2.setTarget (0, 40.0f + (float) k);
+        if (k == 1) afterFirst = e2.notes();
+    }
+    for (int k = 0; k < 32; ++k) REQUIRE (e2.undo());
+    REQUIRE_FALSE (e2.undo());
+    REQUIRE (e2.notes()[0].targetMidi == afterFirst[0].targetMidi);
+    REQUIRE (e2.canRedo());
+    for (int k = 0; k < 32; ++k) REQUIRE (e2.redo());
+    REQUIRE (e2.notes()[0].targetMidi == 73.0f);
+    e2.undo();
+    e2.beginEdit(); // a new edit after an undo clears the redo list
+    REQUIRE_FALSE (e2.canRedo());
+}
+
+TEST_CASE ("Tune graph: the snapshot hand-over frees old lists only when the audio thread has moved on")
+{
+    SnapshotHandover h;
+    std::vector<GraphNote> a { { 0, 100, 60, 60 } }, b { { 0, 100, 61, 61 } }, c { { 0, 100, 62, 62 } };
+    h.publish (a);
+    const GraphSnapshot* inUse = h.begin(); // the audio thread is in a block holding list a
+    REQUIRE (inUse != nullptr);
+    REQUIRE (inUse->targetMidiAt (50, 0.0f) == 60.0f);
+    h.publish (b);
+    REQUIRE (h.retiredCount() == 1); // a is still in use: kept
+    REQUIRE (inUse->targetMidiAt (50, 0.0f) == 60.0f);
+    h.end();
+    h.publish (c); // between blocks: everything retired is freed
+    REQUIRE (h.retiredCount() == 0);
+    REQUIRE (h.begin()->targetMidiAt (50, 0.0f) == 62.0f);
+    h.end();
+}

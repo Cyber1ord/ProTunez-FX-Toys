@@ -59,6 +59,7 @@ if(PTFX_BUILD_PLUGIN)
         Source/UI/PlateView.cpp
         Source/UI/MorphView.cpp
         Source/UI/TuneView.cpp
+        Source/UI/TuneGraphView.cpp
         Source/PluginEditor.cpp)
 
     target_compile_definitions(ProTunezFXToys PUBLIC

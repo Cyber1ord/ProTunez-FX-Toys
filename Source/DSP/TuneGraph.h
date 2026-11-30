@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -402,5 +403,162 @@ public:
 
 private:
     std::vector<GraphNote> notes;
+};
+
+/** Graph editing model (Task 9): the note list plus a 32-step undo / redo stack. JUCE-free; the screen drives it and hands the result to the
+    plug-in. A drag is one step (`beginEdit` once, then `setTarget` as often as needed); split, join and snapAll are one step each.
+    A new edit after an undo clears the redo list. */
+class GraphEditor
+{
+public:
+    static constexpr int kUndoSteps = 32;
+
+    /** Replaces the list without an undo step and forgets the undo / redo history. */
+    void load (std::vector<GraphNote> v)
+    {
+        list = std::move (v);
+        undoStack.clear();
+        redoStack.clear();
+    }
+    const std::vector<GraphNote>& notes() const { return list; }
+
+    /** Starts one undoable edit: remembers the current list. */
+    void beginEdit()
+    {
+        undoStack.push_back (list);
+        if ((int) undoStack.size() > kUndoSteps) undoStack.erase (undoStack.begin());
+        redoStack.clear();
+    }
+    /** The target in MIDI, rounded to 1 cent and kept in 0..127. No undo step of its own (call beginEdit first). */
+    void setTarget (int i, float midi)
+    {
+        if (valid (i)) list[(size_t) i].targetMidi = std::round (std::min (127.0f, std::max (0.0f, midi)) * 100.0f) * 0.01f;
+    }
+    void setSpeed (int i, float ms) { if (valid (i)) list[(size_t) i].speedMs = std::min (500.0f, std::max (0.0f, ms)); }
+    void setKeep (int i, float keep) { if (valid (i)) list[(size_t) i].keepVibrato = std::min (1.0f, std::max (0.0f, keep)); }
+
+    /** Cuts the note that contains `host` (strictly inside it) in two; both halves keep the note's values. One step. */
+    bool split (std::int64_t host)
+    {
+        for (size_t i = 0; i < list.size(); ++i)
+            if (host > list[i].start && host < list[i].end)
+            {
+                beginEdit();
+                GraphNote second = list[i];
+                list[i].end = host;
+                second.start = host;
+                list.insert (list.begin() + (std::ptrdiff_t) i + 1, second);
+                return true;
+            }
+        return false;
+    }
+    /** Joins note i and the next one into one note with note i's values. One step. */
+    bool join (int i)
+    {
+        if (! valid (i) || ! valid (i + 1)) return false;
+        beginEdit();
+        list[(size_t) i].end = list[(size_t) i + 1].end;
+        list.erase (list.begin() + (std::ptrdiff_t) i + 1);
+        return true;
+    }
+    /** Every target goes to the nearest note of the scale (bit 0 = C; ties go up). An empty scale does nothing. One step. */
+    void snapAll (unsigned scaleMask)
+    {
+        scaleMask &= 0xFFFu;
+        if (scaleMask == 0) return;
+        beginEdit();
+        for (auto& n : list)
+        {
+            const int base = (int) std::floor (n.targetMidi);
+            int best = base;
+            float bestD = 1.0e9f;
+            for (int m = base - 13; m <= base + 14; ++m)
+            {
+                if ((scaleMask & (1u << (((m % 12) + 12) % 12))) == 0) continue;
+                const float d = std::fabs ((float) m - n.targetMidi);
+                if (d <= bestD) { bestD = d; best = m; }
+            }
+            n.targetMidi = (float) best;
+        }
+    }
+
+    bool undo()
+    {
+        if (undoStack.empty()) return false;
+        redoStack.push_back (list);
+        list = std::move (undoStack.back());
+        undoStack.pop_back();
+        return true;
+    }
+    bool redo()
+    {
+        if (redoStack.empty()) return false;
+        undoStack.push_back (list);
+        list = std::move (redoStack.back());
+        redoStack.pop_back();
+        return true;
+    }
+    bool canUndo() const { return ! undoStack.empty(); }
+    bool canRedo() const { return ! redoStack.empty(); }
+
+private:
+    bool valid (int i) const { return i >= 0 && i < (int) list.size(); }
+    std::vector<GraphNote> list;
+    std::vector<std::vector<GraphNote>> undoStack, redoStack;
+};
+
+/** Hand-over of the note list to the audio thread. The message thread builds a GraphSnapshot and `publish`es it (atomic pointer swap);
+    the audio thread brackets each block with `begin()` (gets the current pointer and records the generation it has seen) and `end()`.
+    A replaced snapshot is kept in a retire list and deleted on the message thread (next `publish`) once the audio thread has either
+    begun a block after the swap or is between blocks. The audio thread never allocates, frees, locks or waits. */
+class SnapshotHandover
+{
+public:
+    ~SnapshotHandover()
+    {
+        delete current.load();
+        for (auto& r : retired) delete r.first;
+    }
+    /** Message thread. Sorts, caps at kMaxNotes, swaps, then frees whatever the audio thread can no longer be holding. */
+    void publish (std::vector<GraphNote> notes)
+    {
+        auto* fresh = new GraphSnapshot;
+        fresh->set (std::move (notes));
+        std::lock_guard<std::mutex> lock (retireLock);
+        const GraphSnapshot* old = current.exchange (fresh);
+        const std::uint64_t gen = published.fetch_add (1) + 1;
+        if (old != nullptr) retired.push_back ({ old, gen });
+        for (size_t i = 0; i < retired.size();)
+        {
+            if (! inBlock.load() || seen.load() >= retired[i].second)
+            {
+                delete retired[i].first;
+                retired.erase (retired.begin() + (std::ptrdiff_t) i);
+            }
+            else ++i;
+        }
+    }
+    /** Audio thread, start of a block. */
+    const GraphSnapshot* begin()
+    {
+        inBlock.store (true);
+        seen.store (published.load());
+        return current.load();
+    }
+    /** Audio thread, end of a block. */
+    void end() { inBlock.store (false); }
+    /** Snapshots replaced but not yet freed (message thread; for tests). */
+    int retiredCount()
+    {
+        std::lock_guard<std::mutex> lock (retireLock);
+        return (int) retired.size();
+    }
+
+private:
+    std::atomic<const GraphSnapshot*> current { nullptr };
+    std::atomic<std::uint64_t> published { 0 }, seen { 0 };
+    std::atomic<bool> inBlock { false };
+    std::mutex retireLock; // message-thread publishers only; the audio thread never touches it
+    std::vector<std::pair<const GraphSnapshot*, std::uint64_t>> retired;
 };
 } // namespace ptfx

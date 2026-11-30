@@ -67,7 +67,13 @@ void ProTunezFXToysProcessor::pushParams (EffectId e)
         case EffectId::echo:  echo.setParams (params::readEcho (apvts)); break;
         case EffectId::plate: plate.setParams (params::readPlate (apvts)); break;
         case EffectId::morph: morph.setParams (params::readMorph (apvts)); break;
-        case EffectId::tune:  tune.setParams (params::readTune (apvts)); break;
+        case EffectId::tune:
+        {
+            auto tp = params::readTune (apvts);
+            if (isStandalone()) tp.mode = 0; // no host timeline: Graph falls back to Auto
+            tune.setParams (tp);
+            break;
+        }
         case EffectId::wider: case EffectId::filter: case EffectId::crystal: case EffectId::space: case EffectId::freeze:
         default: break;
     }
@@ -97,6 +103,7 @@ void ProTunezFXToysProcessor::prepareToPlay (double sampleRate, int samplesPerBl
         ptfx::rescale (graphNotes, graphSr, sampleRate);
         graphSr = sampleRate;
         writeGraphToState();
+        publishGraph();
     }
     prepared = true;
 }
@@ -126,6 +133,7 @@ void ProTunezFXToysProcessor::processBlock (juce::AudioBuffer<float>& buffer, ju
     const double bpm = tr.bpm;
     for (int i = 0; i < kNumEffects; ++i)
         if (auto* e = engine ((EffectId) i)) { e->setTempo (bpm); e->setTransport (tr); }
+    tune.setGraph (graphHandover.begin()); // the note list stays valid until end() at the end of the block
     // Echo can run from its own Tap tempo instead of the host.
     const double eb = params::getb (apvts, "echo_usehost") ? bpm : (double) params::get (apvts, "echo_bpm");
     echo.setTempo (eb);
@@ -173,6 +181,7 @@ void ProTunezFXToysProcessor::processBlock (juce::AudioBuffer<float>& buffer, ju
     float pout = 0.0f;
     for (int i = 0; i < n; ++i) pout = std::max (pout, std::max (std::fabs (l[i]), std::fabs (r[i])));
     outPeak.store (std::max (pout, outPeak.load() * 0.9f));
+    graphHandover.end();
 
     if (buffer.getNumChannels() < 2)
         for (int i = 0; i < n; ++i) l[i] = 0.5f * (l[i] + r[i]);
@@ -273,6 +282,12 @@ void ProTunezFXToysProcessor::writeGraphToState()
     apvts.state.setProperty ("tuneGraph", graphNotes.empty() ? juce::String() : juce::String (serialise (graphNotes, graphSr)), nullptr);
 }
 
+void ProTunezFXToysProcessor::publishGraph()
+{
+    graphHandover.publish (graphNotes);
+    ++graphVer;
+}
+
 void ProTunezFXToysProcessor::loadGraphFromState()
 {
     graphNotes.clear();
@@ -293,6 +308,7 @@ void ProTunezFXToysProcessor::loadGraphFromState()
             writeGraphToState();
         }
     }
+    publishGraph();
 }
 
 void ProTunezFXToysProcessor::setGraphNotes (std::vector<GraphNote> notes)
@@ -308,6 +324,7 @@ void ProTunezFXToysProcessor::setGraphNotes (std::vector<GraphNote> notes)
     graphNotes = std::move (notes);
     graphSr = sr;
     writeGraphToState();
+    publishGraph();
 }
 
 void ProTunezFXToysProcessor::startGraphTracking()

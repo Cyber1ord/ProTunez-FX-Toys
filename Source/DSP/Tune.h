@@ -348,6 +348,8 @@ public:
     }
     /** While on (and the host plays) every analysis hop is logged: host sample of the window centre, raw pitch (0 = unvoiced), confidence. */
     void setCapture (bool on) { capture.store (on, std::memory_order_relaxed); }
+    /** Graph mode (Task 9): the note list the audio thread reads (set at the start of every block; nullptr = none). */
+    void setGraph (const GraphSnapshot* g) { graph = g; }
     PitchLog& pitchLog() { return log; }
     const PitchLog& pitchLog() const { return log; }
     int droppedGrains() const
@@ -363,7 +365,9 @@ private:
     std::int64_t hostAtBlock = 0;
     double coreAtBlock = 0.0;
     bool hostPlaying = false;
+    const GraphSnapshot* graph = nullptr;
     static constexpr int kMaxNotes = 16, kRecs = 64, kRunHops = 3;
+    static constexpr float kGraphEditMidi = 1.0e-3f; // a graph note whose target is within this of its detected pitch is untouched
     static constexpr float kVibratoHz = 1.5f, kConfirmMs = 30.0f, kMinHystCents = 20.0f;
     static constexpr int kVoices = 4;
     static constexpr float kDriftCents = 8.0f, kWanderDb = 0.7f;
@@ -495,7 +499,30 @@ private:
         // note choice
         const float hyst = std::max (kMinHystCents, p.tolCents);
         const bool useMidi = p.midiTarget && numNotes > 0;
-        if (! p.correct) curNote = -1;
+        // Graph mode (Task 9): the target comes from the edited note list at the host time of this hop, not from a scale. An untouched
+        // note (target == detected) and everything outside the notes (or with the transport stopped) is left alone: no correction at all.
+        const bool graphMode = p.mode == 1;
+        float graphTargetC = 0.0f, hopSpeed = p.speedMs, hopNatural = p.natural, slowC = s3;
+        int graphHn = -1;
+        if (graphMode)
+        {
+            curNote = -1; pendNote = -1; confirmFor = 0.0;
+            hopNatural = 1.0f; // untouched: while a correction is let go of, nothing of the sung contour is removed
+            if (p.correct && hostPlaying && graph != nullptr)
+                if (const GraphNote* g = graph->noteAt (hostAtBlock + (std::int64_t) std::llround (h.centre - coreAtBlock)))
+                {
+                    graphHn = (int) std::lround (g->targetMidi);
+                    if (std::fabs (g->targetMidi - g->detectedMidi) > kGraphEditMidi)
+                    {
+                        curNote = graphHn;
+                        graphTargetC = 100.0f * g->targetMidi;
+                        slowC = 100.0f * g->detectedMidi; // the note's own slow pitch is known in advance: no lag, no leak of the step from the last note
+                        hopSpeed = g->speedMs;
+                        hopNatural = g->keepVibrato;
+                    }
+                }
+        }
+        else if (! p.correct) curNote = -1;
         else if (useMidi) curNote = heldTarget (midi);
         else
         {
@@ -510,7 +537,7 @@ private:
         }
         tgtMidi.store (curNote, std::memory_order_relaxed);
         // the note the harmonies are built on: the corrected note, else the nearest note of the scale (held at the boundaries)
-        int hn = curNote;
+        int hn = graphMode && graphHn >= 0 ? graphHn : curNote;
         if (hn < 0)
         {
             hn = targetNote (midi, hLast, p.key, p.scale, p.customMask, hyst);
@@ -519,12 +546,13 @@ private:
         hLast = hn;
 
         // correction
-        const float err = curNote >= 0 ? 100.0f * (float) curNote - s3 : 0.0f;
-        const float tol = p.tolCents;
+        const float tgtC = graphMode ? graphTargetC : 100.0f * (float) curNote;
+        const float err = curNote >= 0 ? tgtC - slowC : 0.0f;
+        const float tol = graphMode ? 0.0f : p.tolCents;
         const bool active = curNote >= 0 && (std::fabs (err) > tol || (wasActive && std::fabs (err) > tol - 2.0f && tol > 0.0f));
         wasActive = active;
         const float aT = active ? 1.0f : 0.0f, eT = active ? err : 0.0f;
-        const float tauMs = std::max (p.speedMs, 0.0f);
+        const float tauMs = std::max (hopSpeed, 0.0f);
         if (first) a = aT; // a new run starts at once (e = 0 there, so nothing jumps)
         if (tauMs < 0.5f) { e = eT; a = aT; }
         else
@@ -538,22 +566,22 @@ private:
         if (fresh)
         {
             // the run began kRunHops - 1 hops ago: give those hops the glide they would have had (they are not yet all heard)
-            const float nat = clampv (p.natural, 0.0f, 1.0f);
+            const float nat = clampv (hopNatural, 0.0f, 1.0f);
             for (int m = 0; m < kRunHops - 1 && m < recCount; ++m)
             {
                 Rec& r = recs[(recHead - (kRunHops - 2 - m) + kRecs) % kRecs];
                 const double elapsed = (double) (m) * dt;
                 const float em = tauMs < 0.5f ? eT : eT * (1.0f - std::exp (-(float) (elapsed / (0.001 * (double) tauMs * sr))));
                 r.a = aT;
-                r.outAbs = aT > 0.0f ? r.c + aT * (em - (1.0f - nat) * (r.c - s3)) : r.c;
+                r.outAbs = aT > 0.0f ? r.c + aT * (em - (1.0f - nat) * (r.c - slowC)) : r.c;
                 r.note = hn;
-                r.vib = (r.c - s3) * (1.0f - aT * (1.0f - nat));
+                r.vib = (r.c - slowC) * (1.0f - aT * (1.0f - nat));
             }
         }
-        const float natC = clampv (p.natural, 0.0f, 1.0f);
-        const float d = a * (e - (1.0f - natC) * (c - s3));
+        const float natC = clampv (hopNatural, 0.0f, 1.0f);
+        const float d = a * (e - (1.0f - natC) * (c - slowC));
         detCents.store (curNote >= 0 ? c - 100.0f * (float) curNote : 0.0f, std::memory_order_relaxed);
-        const float vibOut = (c - s3) * (1.0f - a * (1.0f - natC));
+        const float vibOut = (c - slowC) * (1.0f - a * (1.0f - natC));
         const float kv = 1.0f - std::exp (-(float) (dt / (0.5 * sr)));
         vibPow += kv * (vibOut * vibOut - vibPow);
         vibAmp = std::sqrt (2.0f * vibPow);

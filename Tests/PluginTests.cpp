@@ -1,6 +1,7 @@
 // Tests that need JUCE: presets, A/B, revert. Uses the real parameter layout.
 #include "../Source/Params/Layout.h"
 #include "../Source/PresetManager.h"
+#include "../Source/UI/TuneGraphView.h"
 #include "Golden.h"
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -908,12 +909,13 @@ namespace
 {
 std::atomic<bool> gCountAllocs { false };
 std::atomic<long> gAllocs { 0 };
+thread_local bool tlNoCount = false; // a helper thread (the "message thread" of a test) is not the audio thread: its allocations are not counted
 } // namespace
 
 // Test-only allocation counter (Task 8 test 6 uses it for the capture path; Task 9 reuses it).
 void* operator new (std::size_t n)
 {
-    if (gCountAllocs.load (std::memory_order_relaxed)) gAllocs.fetch_add (1, std::memory_order_relaxed);
+    if (gCountAllocs.load (std::memory_order_relaxed) && ! tlNoCount) gAllocs.fetch_add (1, std::memory_order_relaxed);
     if (void* p = std::malloc (n != 0 ? n : 1)) return p;
     throw std::bad_alloc();
 }
@@ -1010,4 +1012,242 @@ TEST_CASE ("Tune graph: tracking a take in the plug-in, and the caps never block
     REQUIRE (pr.p.getGraphNotes().size() == 4096);
     REQUIRE (pr.p.graphNotesDropped() == 904);
     REQUIRE (pr.p.getGraphMessage().contains ("4096"));
+}
+
+// ---------------------------------------------------------------- v0.6 Task 9: Graph mode playback and editor
+#include <thread>
+
+TEST_CASE ("Tune graph: swapping the note list on the audio thread never frees or allocates there")
+{
+    Proc pr;
+    pr.set ("effect", 8.0f);
+    pr.set ("tune_mix", 100.0f);
+    pr.set ("tune_mode", 1.0f);
+    FakePlayHead head;
+    pr.p.setPlayHead (&head);
+    pr.p.setGraphNotes (demoNotes (4));
+    pr.silence (24000);
+    const auto s = ptfx::test::vowel (96000, 220.0f, 48000.0);
+    juce::AudioBuffer<float> in (2, 96000);
+    for (int i = 0; i < 96000; ++i) { in.setSample (0, i, s.l[(size_t) i]); in.setSample (1, i, s.l[(size_t) i]); }
+    std::atomic<bool> done { false };
+    std::atomic<int> swaps { 0 };
+    std::thread messageThread ([&]
+    {
+        tlNoCount = true;
+        for (int k = 0; k < 100; ++k)
+        {
+            pr.p.setGraphNotes (demoNotes (1 + k % 40)); // building, publishing and freeing happen here, never on the audio thread
+            ++swaps;
+            std::this_thread::sleep_for (std::chrono::milliseconds (1));
+        }
+        done = true;
+    });
+    juce::MidiBuffer midi;
+    juce::AudioBuffer<float> sub (2, 512); // allocated once, outside the counted region
+    gAllocs.store (0);
+    gCountAllocs.store (true);
+    long blocks = 0;
+    int pos = 0;
+    while (! done.load() || blocks < 40)
+    {
+        juce::AudioPlayHead::PositionInfo info;
+        info.setTimeInSamples (1000000 + 512 * blocks); info.setIsPlaying (true); info.setBpm (120.0);
+        head.pos = info;
+        sub.copyFrom (0, 0, in, 0, pos, 512);
+        sub.copyFrom (1, 0, in, 1, pos, 512);
+        pr.p.processBlock (sub, midi);
+        pos = (pos + 512) % (96000 - 512);
+        ++blocks;
+    }
+    gCountAllocs.store (false);
+    messageThread.join();
+    INFO ("blocks " << blocks << " swaps " << swaps.load());
+    REQUIRE (swaps.load() == 100);
+    REQUIRE (blocks >= 40);
+    REQUIRE (gAllocs.load() == 0);
+    REQUIRE (pr.p.getGraphNotes().size() == 1 + 99 % 40);
+
+    // the last swap really reaches the audio thread: a note +1 semitone over a fresh run is played one semitone up (host range far from the swaps above)
+    pr.p.setGraphNotes ({ { 5000000, 5000000 + 96000, 57.0f, 58.0f, 20.0f, 1.0f } });
+    std::vector<float> out;
+    for (int i = 0; i < 96000; i += 512)
+    {
+        juce::AudioPlayHead::PositionInfo info;
+        info.setTimeInSamples (5000000 + i); info.setIsPlaying (true); info.setBpm (120.0);
+        head.pos = info;
+        sub.copyFrom (0, 0, in, 0, i, 512);
+        sub.copyFrom (1, 0, in, 1, i, 512);
+        pr.p.processBlock (sub, midi);
+        for (int k = 0; k < 512; ++k) out.push_back (sub.getSample (0, k));
+    }
+    double mean = 0.0;
+    int cnt = 0;
+    for (const auto& f : ptfx::test::yinTrack (out, 48000.0, 30000, 90000)) { mean += 1200.0 * std::log2 (f.hz / (220.0 * std::pow (2.0, 1.0 / 12.0))); ++cnt; }
+    REQUIRE (cnt > 10);
+    mean /= cnt;
+    INFO ("mean " << mean << " cents re A#3");
+    REQUIRE (std::fabs (mean) < 10.0);
+    pr.p.setPlayHead (nullptr);
+}
+
+namespace
+{
+std::vector<ptfx::GraphNote> viewNotes()
+{
+    std::vector<ptfx::GraphNote> v;
+    for (int i = 0; i < 3; ++i) v.push_back ({ 48000LL * i, 48000LL * i + 40000, 60.0f + 2.0f * (float) i, 60.0f + 2.0f * (float) i, 25.0f, 1.0f });
+    return v;
+}
+
+struct ViewFx
+{
+    Proc pr;
+    std::unique_ptr<ptfx::ui::TuneGraphView> view;
+    explicit ViewFx (bool standalone = false) : pr (standalone ? (juce::AudioProcessor::setTypeOfNextNewPlugin (juce::AudioProcessor::wrapperType_Standalone), 48000.0) : 48000.0)
+    {
+        juce::AudioProcessor::setTypeOfNextNewPlugin (juce::AudioProcessor::wrapperType_Undefined);
+        pr.p.setGraphNotes (viewNotes());
+        view = std::make_unique<ptfx::ui::TuneGraphView> (pr.p);
+        view->setBounds (0, 0, 900, 270);
+    }
+    juce::MouseEvent ev (juce::Point<float> pt, juce::Point<float> down, bool shift, bool dragged, int clicks = 1)
+    {
+        auto mods = juce::ModifierKeys (juce::ModifierKeys::leftButtonModifier | (shift ? juce::ModifierKeys::shiftModifier : 0));
+        return juce::MouseEvent (juce::Desktop::getInstance().getMainMouseSource(), pt, mods, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, view.get(), view.get(),
+                                 juce::Time::getCurrentTime(), down, juce::Time::getCurrentTime(), clicks, dragged);
+    }
+    void drag (juce::Point<float> from, float dy, bool shift = false)
+    {
+        const auto to = from.translated (0.0f, dy);
+        view->mouseDown (ev (from, from, shift, false));
+        view->mouseDrag (ev (to, from, shift, true));
+        view->mouseUp (ev (to, from, shift, true));
+    }
+};
+} // namespace
+
+TEST_CASE ("Tune graph view: dragging a block changes its target by whole semitones, Shift by cents")
+{
+    ViewFx fx;
+    auto& v = *fx.view;
+    REQUIRE (v.model().notes().size() == 3);
+    const float pps = v.pixelsPerSemitone();
+    REQUIRE (pps > 2.0f);
+    fx.drag (v.blockBounds (1).getCentre(), -2.0f * pps); // up two semitones
+    REQUIRE (v.model().notes()[1].targetMidi == Approx (64.0f).margin (1e-4));
+    REQUIRE (fx.pr.p.getGraphNotes()[1].targetMidi == Approx (64.0f).margin (1e-4)); // the plug-in has it
+    fx.drag (v.blockBounds (1).getCentre(), 1.4f * pps); // 1.4 st down rounds to 1
+    REQUIRE (v.model().notes()[1].targetMidi == Approx (63.0f).margin (1e-4));
+    fx.drag (v.blockBounds (1).getCentre(), -0.37f * pps, true); // Shift: 37 cents up
+    REQUIRE (v.model().notes()[1].targetMidi == Approx (63.37f).margin (0.006));
+    REQUIRE (v.model().notes()[0].targetMidi == 60.0f); // the others did not move
+    REQUIRE (v.model().notes()[2].targetMidi == 64.0f);
+}
+
+TEST_CASE ("Tune graph view: split, join, SNAP ALL and 32-step undo/redo edit the note list as asked")
+{
+    ViewFx fx;
+    auto& v = *fx.view;
+    const auto original = v.model().notes();
+    REQUIRE (v.splitAt (original[1].start + 20000));
+    REQUIRE (v.model().notes().size() == 4);
+    REQUIRE (v.model().notes()[1].start == original[1].start);
+    REQUIRE (v.model().notes()[1].end == original[1].start + 20000);
+    REQUIRE (v.model().notes()[2].start == original[1].start + 20000);
+    REQUIRE (v.model().notes()[2].end == original[1].end);
+    REQUIRE (fx.pr.p.getGraphNotes().size() == 4);
+    v.select (1);
+    REQUIRE (v.joinSelected());
+    REQUIRE (v.model().notes().size() == 3);
+    for (size_t i = 0; i < 3; ++i)
+    {
+        REQUIRE (v.model().notes()[i].start == original[i].start);
+        REQUIRE (v.model().notes()[i].end == original[i].end);
+        REQUIRE (v.model().notes()[i].targetMidi == original[i].targetMidi);
+        REQUIRE (v.model().notes()[i].detectedMidi == original[i].detectedMidi);
+    }
+
+    // SNAP ALL in D minor
+    fx.pr.set ("tune_key", 2.0f);
+    fx.pr.set ("tune_scale", 2.0f);
+    {
+        const float pps = v.pixelsPerSemitone();
+        fx.drag (v.blockBounds (0).getCentre(), -0.4f * pps, true); // 60.4: off the scale
+    }
+    v.snapAll();
+    const unsigned dMinor = ptfx::Tune::scaleMask (2, ptfx::Tune::Scale::minor, 0);
+    for (const auto& n : v.model().notes())
+    {
+        REQUIRE (n.targetMidi == std::round (n.targetMidi));
+        REQUIRE ((dMinor & (1u << (((int) n.targetMidi % 12 + 12) % 12))) != 0);
+    }
+
+    // 33 edits, then 32 undos: the state after edit 1
+    ViewFx e2;
+    auto& w = *e2.view;
+    const float pps = w.pixelsPerSemitone();
+    std::vector<ptfx::GraphNote> afterFirst;
+    for (int k = 0; k < 33; ++k)
+    {
+        e2.drag (w.blockBounds (0).getCentre(), -1.0f * pps); // up one semitone each
+        if (k == 0) afterFirst = w.model().notes();
+    }
+    REQUIRE (w.model().notes()[0].targetMidi == Approx (60.0f + 33.0f).margin (1e-4));
+    for (int k = 0; k < 32; ++k) REQUIRE (w.undo());
+    REQUIRE_FALSE (w.undo());
+    REQUIRE (w.model().notes()[0].targetMidi == afterFirst[0].targetMidi);
+    REQUIRE (e2.pr.p.getGraphNotes()[0].targetMidi == afterFirst[0].targetMidi);
+    for (int k = 0; k < 32; ++k) REQUIRE (w.redo());
+    REQUIRE (w.model().notes()[0].targetMidi == Approx (93.0f).margin (1e-4));
+}
+
+TEST_CASE ("Tune graph: the standalone app shows the host-timeline message and Graph is disabled")
+{
+    ViewFx host (false);
+    REQUIRE (host.pr.p.isStandalone() == false);
+    REQUIRE (host.view->graphEnabled());
+    REQUIRE (host.view->message().isEmpty());
+
+    ViewFx sa (true);
+    REQUIRE (sa.pr.p.isStandalone());
+    REQUIRE_FALSE (sa.view->graphEnabled());
+    REQUIRE (sa.view->message().contains ("host timeline"));
+
+    // Graph falls back to Auto processing: a take 30 cents sharp is corrected to the note although a graph note says +1 semitone
+    sa.pr.set ("effect", 8.0f);
+    sa.pr.set ("tune_mix", 100.0f);
+    sa.pr.set ("tune_mode", 1.0f);
+    sa.pr.set ("tune_speed", 20.0f);
+    sa.pr.set ("tune_natural", 0.0f);
+    const float d3 = 146.8324f * std::pow (2.0f, 30.0f / 1200.0f);
+    sa.pr.p.setGraphNotes ({ { 1000000, 1000000 + 96000, 50.3f, 51.3f, 25.0f, 1.0f } });
+    FakePlayHead head;
+    sa.pr.p.setPlayHead (&head);
+    const auto s = ptfx::test::vowel (96000, d3, 48000.0);
+    juce::AudioBuffer<float> in (2, 96000);
+    for (int i = 0; i < 96000; ++i) { in.setSample (0, i, s.l[(size_t) i]); in.setSample (1, i, s.l[(size_t) i]); }
+    juce::MidiBuffer midi;
+    std::vector<float> out;
+    for (int i = 0; i < 96000; i += 512)
+    {
+        juce::AudioPlayHead::PositionInfo info;
+        info.setTimeInSamples (1000000 + i); info.setIsPlaying (true); info.setBpm (120.0);
+        head.pos = info;
+        juce::AudioBuffer<float> sub (in.getArrayOfWritePointers(), 2, i, std::min (512, 96000 - i));
+        sa.pr.p.processBlock (sub, midi);
+        for (int k = 0; k < sub.getNumSamples(); ++k) out.push_back (sub.getSample (0, k));
+    }
+    sa.pr.p.setPlayHead (nullptr);
+    double mean = 0.0;
+    int n = 0;
+    for (const auto& f : ptfx::test::yinTrack (out, 48000.0, 30000, 90000))
+    {
+        mean += 1200.0 * std::log2 (f.hz / 146.8324);
+        ++n;
+    }
+    REQUIRE (n > 10);
+    mean /= n;
+    INFO ("mean " << mean << " cents re D3 (Auto: 0, Graph edit: +100)");
+    REQUIRE (std::fabs (mean) < 6.0);
 }

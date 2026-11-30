@@ -1,5 +1,6 @@
 // Renders every effect screen to PNG exactly as the plug-in draws it (used for checks and progress shots).
 #include "../Source/PluginEditor.h"
+#include "../Source/UI/TuneGraphView.h"
 
 int main (int argc, char** argv)
 {
@@ -55,6 +56,34 @@ int main (int argc, char** argv)
                 tabs (*ed);
             }
         }
+    }
+
+    // Tune in Graph mode with a demo take (a short sung phrase: notes at the sung pitch, a few retargeted)
+    {
+        auto setp = [&] (const char* id, float v) { auto* q = proc.apvts.getParameter (id); q->setValueNotifyingHost (q->convertTo0to1 (v)); };
+        setp ("effect", (float) (int) ptfx::EffectId::tune);
+        setp ("tune_mode", 1.0f);
+        setp ("tune_key", 2.0f);
+        setp ("tune_scale", 2.0f);
+        const std::int64_t base = 480000;
+        struct N { double t0, t1; float det, tgt, speed, keep; };
+        const N demo[] = { { 0.0, 0.55, 62.2f, 62.0f, 25, 1 }, { 0.55, 1.1, 64.4f, 65.0f, 40, 1 }, { 1.1, 1.5, 65.7f, 65.7f, 25, 1 }, { 1.7, 2.4, 67.8f, 67.0f, 10, 0.4f },
+                           { 2.4, 3.0, 66.1f, 69.0f, 25, 1 }, { 3.0, 3.9, 62.9f, 62.0f, 60, 0.7f } };
+        std::vector<ptfx::GraphNote> notes;
+        for (const auto& n : demo) notes.push_back ({ base + (std::int64_t) (n.t0 * 48000.0), base + (std::int64_t) (n.t1 * 48000.0), n.det, n.tgt, n.speed, n.keep });
+        proc.setGraphNotes (notes);
+        std::unique_ptr<juce::AudioProcessorEditor> ed (proc.createEditor());
+        ed->setSize (1000, 600);
+        std::function<void (juce::Component&)> pick = [&] (juce::Component& c)
+        {
+            if (auto* v = dynamic_cast<ptfx::ui::TuneGraphView*> (&c)) { v->select (3); v->fitToNotes(); }
+            for (auto* ch : c.getChildren()) pick (*ch);
+        };
+        pick (*ed);
+        auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 2.0f);
+        juce::FileOutputStream os (out.getChildFile ("9-tune-graph.png"));
+        os.setPosition (0); os.truncate();
+        juce::PNGImageFormat().writeImageToStream (img, os);
     }
     return 0;
 }
