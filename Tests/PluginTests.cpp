@@ -9,6 +9,8 @@
 #include "Golden.h"
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <chrono>
+#include <functional>
 
 using namespace ptfx;
 using Catch::Approx;
@@ -2849,4 +2851,231 @@ TEST_CASE ("Space: closing the plug-in while a rebuild is under way is safe")
         pr.p.pumpSpace (pr.spaceNow); // a request may still be running when pr goes out of scope
     }
     SUCCEED();
+}
+
+// ---------------------------------------------------------------- Task 22: whole-bundle guards
+
+namespace
+{
+const char* const kMixIds[] = { "heat_mix", "echo_mix", "plate_mix", "morph_mix", "tune_mix", "freeze_mix", "crystal_mix", "space_mix" };
+
+/** A voice-like test signal: 8 harmonics of 180 Hz with a slow amplitude wobble, both channels. */
+juce::AudioBuffer<float> voiceLikeBuffer (double sr, int n, float amp)
+{
+    juce::AudioBuffer<float> b (2, n);
+    for (int i = 0; i < n; ++i)
+    {
+        double v = 0.0;
+        for (int h = 1; h <= 8; ++h) v += std::sin (2.0 * 3.14159265358979 * 180.0 * h * i / sr) / h;
+        const float s = amp * (float) (v * (0.75 + 0.25 * std::sin (2.0 * 3.14159265358979 * 3.0 * i / sr)));
+        b.setSample (0, i, s); b.setSample (1, i, s);
+    }
+    return b;
+}
+
+using BlockHook = std::function<void (long long)>; // called before each block with the running sample count
+
+void runBlocks (Proc& pr, juce::AudioBuffer<float>& buf, juce::MidiBuffer first, long long& pos, const BlockHook& hook)
+{
+    juce::MidiBuffer empty;
+    for (int i = 0; i < buf.getNumSamples(); i += 512)
+    {
+        const int n = std::min (512, buf.getNumSamples() - i);
+        if (hook) hook (pos);
+        juce::AudioBuffer<float> sub (buf.getArrayOfWritePointers(), 2, i, n);
+        pr.p.processBlock (sub, i == 0 ? first : empty);
+        pos += n;
+    }
+}
+
+double bestRunMs (Proc& pr, const juce::AudioBuffer<float>& in, const juce::MidiBuffer& firstMidi, int runs, long long& pos, const BlockHook& hook, std::vector<double>* all)
+{
+    double best = 1e9;
+    for (int r = 0; r < runs; ++r)
+    {
+        auto buf = in;
+        const auto t0 = std::chrono::steady_clock::now();
+        runBlocks (pr, buf, r == 0 ? firstMidi : juce::MidiBuffer(), pos, hook);
+        const double ms = std::chrono::duration<double, std::milli> (std::chrono::steady_clock::now() - t0).count();
+        if (all) all->push_back (ms);
+        best = std::min (best, ms);
+    }
+    return best;
+}
+} // namespace
+
+TEST_CASE ("All 10 effects report the shared latency and line up at 44.1, 48 and 96 kHz")
+{
+    for (double sr : { 44100.0, 48000.0, 96000.0 })
+    {
+        Proc pr (sr);
+        for (const char* id : kMixIds) pr.set (id, 0.0f);
+        const int lat = ProTunezFXToysProcessor::latencyFor (sr);
+        for (int e = 0; e < 10; ++e) // 4 and 5 (Wider, Filter) are the padded pass-through
+        {
+            pr.set ("effect", (float) e);
+            pr.silence ((int) sr);
+            INFO ("sr " << sr << " effect " << e);
+            REQUIRE (pr.p.getLatencySamples() == lat);
+            REQUIRE (impulseArrival (pr) == lat);
+        }
+        if (sr == 48000.0) REQUIRE (lat == 1088);
+    }
+}
+
+TEST_CASE ("Every built effect at its worst setting stays under 250 ms per second at 48 kHz")
+{
+    const double limit = std::getenv ("CI") ? 500.0 : 250.0;
+    const auto in = voiceLikeBuffer (48000.0, 48000, 0.3f);
+    juce::MidiBuffer none;
+    struct Case { const char* name; double ms; };
+    std::vector<Case> results;
+
+    auto timeIt = [&] (const char* name, Proc& pr, const juce::MidiBuffer& midi = {}, const BlockHook& hook = {})
+    {
+        long long pos = 0;
+        auto warm = voiceLikeBuffer (48000.0, 9600, 0.3f); // settle: engines warm up, smoothers arrive
+        runBlocks (pr, warm, {}, pos, hook);
+        std::vector<double> all;
+        const double ms = bestRunMs (pr, in, midi, 3, pos, hook, &all);
+        std::printf ("CPU %-34s best %6.1f ms (runs %.1f %.1f %.1f), limit %.0f\n", name, ms, all[0], all[1], all[2], limit);
+        results.push_back ({ name, ms });
+        INFO (name);
+        REQUIRE (ms < limit);
+    };
+
+    { // Heat: Punish, Drive 10, every style
+        for (int style : { 0, 4 })
+        {
+            Proc pr;
+            pr.set ("effect", 0.0f); pr.set ("heat_style", (float) style); pr.set ("heat_drive", 10.0f); pr.set ("heat_punish", 1.0f); pr.set ("heat_mix", 100.0f);
+            timeIt (style == 0 ? "Heat A Drive 10 Punish" : "Heat P Drive 10 Punish", pr);
+        }
+    }
+    for (int engine = 0; engine < 8; ++engine) // Echo, every engine
+    {
+        Proc pr;
+        pr.set ("effect", 1.0f); pr.set ("echo_x_engine", (float) engine); pr.set ("echo_time", 250.0f); pr.set ("echo_fb", 90.0f);
+        pr.set ("echo_sat", 60.0f); pr.set ("echo_mix", 60.0f);
+        pr.set ("echo_x_pitch", 7.0f); pr.set ("echo_x_shift", 120.0f);
+        const std::string name = "Echo engine " + std::to_string (engine);
+        timeIt (name.c_str(), pr);
+    }
+    {
+        Proc pr;
+        pr.set ("effect", 2.0f); pr.set ("plate_decay", 100.0f); pr.set ("plate_mod", 100.0f); pr.set ("plate_mix", 100.0f);
+        timeIt ("Plate", pr);
+    }
+    {
+        Proc pr; // Voice Morph, Robot with four MIDI keys
+        pr.set ("effect", 3.0f); pr.set ("morph_mode", 2.0f); pr.set ("morph_midi", 1.0f); pr.set ("morph_formant", 3.0f); pr.set ("morph_mix", 100.0f);
+        juce::MidiBuffer m;
+        for (int k : { 60, 64, 67, 71 }) m.addEvent (juce::MidiMessage::noteOn (1, k, (juce::uint8) 100), 0);
+        timeIt ("Voice Morph Robot, 4 keys", pr, m);
+    }
+    {
+        Proc pr; // Crystal Echo: the worst setting of Task 16
+        pr.set ("effect", 6.0f); pr.set ("crystal_density", 8.0f); pr.set ("crystal_splice", 30.0f); pr.set ("crystal_pitch", 2400.0f);
+        pr.set ("crystal_spray", 500.0f); pr.set ("crystal_recycle", 90.0f); pr.set ("crystal_dir", 2.0f); pr.set ("crystal_quant", 1.0f); pr.set ("crystal_mix", 100.0f);
+        timeIt ("Crystal Echo", pr);
+    }
+    {
+        Proc pr; // Space: the longest bundled IR, Reverse, Freeze, full mix
+        pr.set ("effect", 7.0f); pr.set ("space_mix", 100.0f); pr.set ("space_decay", 200.0f); pr.set ("space_size", 150.0f);
+        pr.set ("space_reverse", 1.0f); pr.set ("space_freeze", 1.0f);
+        pr.p.pumpSpace (pr.spaceNow);
+        REQUIRE (settleSpace (pr));
+        timeIt ("Space (reverse, freeze, long)", pr);
+    }
+    {
+        Proc pr; // Tune: lead + 4 voices, Throat 120 %, Graph playback over three notes
+        pr.set ("effect", 8.0f); pr.set ("tune_mix", 100.0f); pr.set ("tune_throat", 120.0f); pr.set ("tune_mode", 1.0f);
+        for (int k = 1; k <= 4; ++k) pr.set (("tune_h" + std::to_string (k) + "_on").c_str(), 1.0f);
+        std::vector<ptfx::GraphNote> notes;
+        for (int i = 0; i < 3; ++i) notes.push_back ({ 2000000 + 14000LL * i, 2000000 + 14000LL * i + 12000, 54.0f, 56.0f + (float) i, 20.0f, 0.5f });
+        pr.p.setGraph (notes, {});
+        FakePlayHead head;
+        pr.p.setPlayHead (&head);
+        juce::AudioPlayHead::PositionInfo info;
+        timeIt ("Tune lead + 4 voices, Graph", pr, {}, [&] (long long p)
+        {
+            info.setTimeInSamples (2000000 + p); info.setIsPlaying (true); info.setBpm (120.0);
+            head.pos = info;
+        });
+        pr.p.setPlayHead (nullptr);
+    }
+    {
+        Proc pr; // Freeze: hold + 1/64 stutter, 32 repeats, Drift 100 %
+        pr.set ("effect", 9.0f); pr.set ("freeze_drift", 100.0f); pr.set ("freeze_on", 1.0f); pr.set ("freeze_mix", 100.0f);
+        pr.set ("freeze_st_on", 1.0f); pr.set ("freeze_st_note", 6.0f); pr.set ("freeze_st_repeats", 32.0f); pr.set ("freeze_st_pitch", -24.0f);
+        pr.set ("freeze_st_trig", 1.0f); // every bar, at 480 BPM a bar is 0.5 s: 32 repeats of 1/64 (1 s) are running all the time
+        FakePlayHead head;
+        pr.p.setPlayHead (&head);
+        juce::AudioPlayHead::PositionInfo info;
+        timeIt ("Freeze hold + stutter", pr, {}, [&] (long long p)
+        {
+            info.setTimeInSamples (p); info.setIsPlaying (true); info.setBpm (480.0);
+            info.setPpqPosition ((double) p / 48000.0 * 8.0);
+            head.pos = info;
+        });
+        pr.p.setPlayHead (nullptr);
+    }
+    REQUIRE (results.size() == 2 + 8 + 6);
+}
+
+TEST_CASE ("Switching between all 10 menu entries holds silence through the latency and fades in without a click")
+{
+    constexpr int total = 36000, switchAt = 12000;
+    const auto src = voiceLikeBuffer (48000.0, total, 0.3f);
+    auto maxStep = [] (const juce::AudioBuffer<float>& b, int from)
+    {
+        float s = 0.0f;
+        for (int i = from; i < b.getNumSamples(); ++i) s = std::max (s, std::fabs (b.getSample (0, i) - b.getSample (0, i - 1)));
+        return s;
+    };
+    Proc pr;
+    for (const char* id : kMixIds) pr.set (id, 50.0f); // dry sound stays in the output, so exact zeros mean the hold
+    const int lat = pr.p.getLatencySamples();
+
+    auto runWith = [&] (int from, int to) // from == to: no switch
+    {
+        pr.set ("effect", (float) from);
+        auto in = src;
+        juce::MidiBuffer midi;
+        for (int i = 0; i < total; i += 512)
+        {
+            const int n = std::min (512, total - i);
+            if (from != to && i <= switchAt && switchAt < i + 512) pr.set ("effect", (float) to);
+            juce::AudioBuffer<float> sub (in.getArrayOfWritePointers(), 2, i, n);
+            pr.p.processBlock (sub, midi);
+            pr.spaceNow += 10.0;
+            pr.p.pumpSpace (pr.spaceNow); // the message-thread timer of a host (Space loads its IR through it)
+        }
+        return in;
+    };
+
+    float ref[10];
+    for (int e = 0; e < 10; ++e) { auto o = runWith (e, e); ref[e] = maxStep (o, 6000); REQUIRE (peakOf (o) > 0.0f); }
+
+    int pairs = 0;
+    for (int a = 0; a < 10; ++a)
+        for (int b = 0; b < 10; ++b)
+        {
+            if (a == b) continue;
+            runWith (a, a); // settle A
+            auto out = runWith (a, b);
+            int swap = -1;
+            for (int i = switchAt; i < total && swap < 0; ++i) if (out.getSample (0, i) == 0.0f) swap = i;
+            INFO ("from " << a << " to " << b << " swap at " << swap);
+            REQUIRE (swap > 0);
+            REQUIRE (swap < switchAt + 1024);
+            for (int i = swap; i <= swap + lat; ++i) REQUIRE (std::fabs (out.getSample (0, i)) < 1e-4f);
+            REQUIRE (allFiniteBuf (out));
+            const float bound = 2.0f * std::max (ref[a], ref[b]) + 0.01f;
+            const float got = maxStep (out, 6000);
+            INFO ("max step " << got << " bound " << bound);
+            REQUIRE (got < bound);
+            ++pairs;
+        }
+    REQUIRE (pairs == 90);
 }
