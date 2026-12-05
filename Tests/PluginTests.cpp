@@ -49,7 +49,7 @@ struct Fixture
 TEST_CASE ("Presets: each built effect has the five factory folders with at least two presets each")
 {
     Fixture f;
-    for (auto e : { EffectId::heat, EffectId::echo, EffectId::plate, EffectId::morph, EffectId::tune, EffectId::freeze })
+    for (auto e : { EffectId::heat, EffectId::echo, EffectId::plate, EffectId::morph, EffectId::tune, EffectId::freeze, EffectId::crystal })
     {
         auto cats = f.pm.categories (e);
         for (auto* c : { "Church Vocal", "Podcast Voice", "Choir", "Music", "Creative" })
@@ -584,7 +584,8 @@ TEST_CASE ("Parameters: every v0.5 ID keeps its range, default and choice list")
     // Task 7 appends the 47 tune_ IDs after Voice Morph; nothing else crept in and the 98 keep their host positions.
     // Task 12 appends the 7 echo_x_ IDs after the tune_ ones (a separate function in the Layout, so no host index moves).
     // Task 15 appends the 17 freeze_ IDs after the echo_x_ ones (addFreezeParams runs after addEchoEngineParams, not right after addTuneParams: see the ledger).
-    REQUIRE (pr.p.getParameters().size() == checked + 47 + 7 + 17);
+    // Task 17 appends the 28 crystal_ IDs after the freeze_ ones.
+    REQUIRE (pr.p.getParameters().size() == checked + 47 + 7 + 17 + 28);
     int pos = 0;
     for (auto& g : golden::kParams)
         REQUIRE (juce::String (g.id) == dynamic_cast<juce::RangedAudioParameter*> (pr.p.getParameters()[pos++])->getParameterID());
@@ -594,6 +595,8 @@ TEST_CASE ("Parameters: every v0.5 ID keeps its range, default and choice list")
         REQUIRE (dynamic_cast<juce::RangedAudioParameter*> (pr.p.getParameters()[i])->getParameterID().startsWith ("echo_x_"));
     for (int i = checked + 47 + 7; i < checked + 47 + 7 + 17; ++i)
         REQUIRE (dynamic_cast<juce::RangedAudioParameter*> (pr.p.getParameters()[i])->getParameterID().startsWith ("freeze_"));
+    for (int i = checked + 47 + 7 + 17; i < checked + 47 + 7 + 17 + 28; ++i)
+        REQUIRE (dynamic_cast<juce::RangedAudioParameter*> (pr.p.getParameters()[i])->getParameterID().startsWith ("crystal_"));
 }
 
 #if JUCE_LINUX
@@ -750,6 +753,8 @@ TEST_CASE ("Effect menu: Wider and Filter stay coming soon and keep their names"
     REQUIRE (! isBuilt (EffectId::filter));
     REQUIRE (isBuilt (EffectId::tune));     // built in v0.6 Task 7
     REQUIRE (isBuilt (EffectId::freeze));   // built in v0.6 Task 15
+    REQUIRE (isBuilt (EffectId::crystal));  // built in v0.6 Task 17
+    REQUIRE (! isBuilt (EffectId::space));
     REQUIRE (juce::String (effectName (EffectId::wider)) == "Wider");
     REQUIRE (juce::String (effectName (EffectId::filter)) == "Filter");
 
@@ -763,7 +768,7 @@ TEST_CASE ("Effect menu: Wider and Filter stay coming soon and keep their names"
     for (int id = 1; id <= 10; ++id)
     {
         INFO ("menu item " << id);
-        const bool soon = id >= 5 && id <= 8; // Wider, Filter, Crystal Echo, Space (item 9 = Tune and item 10 = Freeze are built)
+        const bool soon = id == 5 || id == 6 || id == 8; // Wider, Filter, Space (item 7 = Crystal Echo, 9 = Tune and 10 = Freeze are built)
         REQUIRE (box->isItemEnabled (id) == ! soon);
     }
 }
@@ -1880,4 +1885,176 @@ TEST_CASE ("Freeze: a MIDI key starts a stutter and its release stops it")
     double acc = 0.0;
     for (int i = t1 + L + 400; i < total - 1; ++i) { const double d = held.getSample (0, i) - in.getSample (0, i - L); acc += d * d; }
     REQUIRE (std::sqrt (acc / (double) (total - 1 - t1 - L - 400)) > 0.1);
+}
+
+// ---------------------------------------------------------------- v0.6 Task 17: Crystal Echo in the plug-in
+#include "../Source/Params/CrystalParams.h"
+
+TEST_CASE ("Crystal: parameters reach the engine")
+{
+    Proc pr;
+    const char* ids[28] = { "crystal_pitch", "crystal_splice", "crystal_delay", "crystal_recycle", "crystal_mix", "crystal_thresh", "crystal_gateduck", "crystal_dir",
+                            "crystal_sync", "crystal_density", "crystal_spray", "crystal_pspray", "crystal_quant", "crystal_key", "crystal_scale", "crystal_window",
+                            "crystal_spread", "crystal_hold", "crystal_fbmode", "crystal_pitch_lr", "crystal_splice_lr", "crystal_delay_lr", "crystal_att", "crystal_rel",
+                            "crystal_lowcut", "crystal_highcut", "crystal_in", "crystal_out" };
+    for (auto* id : ids) REQUIRE (pr.p.apvts.getParameter (id) != nullptr);
+    {
+        const auto d = ptfx::params::readCrystal (pr.p.apvts, 120.0); // the defaults of the plan's table
+        REQUIRE (d.pitchCents == Approx (1200.0f).margin (0.5));
+        REQUIRE (d.spliceMs == Approx (180.0f).margin (0.5));
+        REQUIRE (d.delayMs == Approx (0.0f).margin (0.5));
+        REQUIRE (d.recycle == Approx (0.3f).margin (0.002));
+        REQUIRE (d.mix == Approx (0.4f).margin (0.002));
+        REQUIRE (d.thresholdDb == Approx (-60.0f).margin (0.1));
+        REQUIRE (d.gateDuck == Approx (0.0f).margin (0.002));
+        REQUIRE (d.direction == CrystalEcho::reverse);
+        REQUIRE (d.density == Approx (2.0f).margin (0.01));
+        REQUIRE (! d.quantize);
+        REQUIRE (d.key == 0);
+        REQUIRE (d.scale == CrystalEcho::major);
+        REQUIRE (d.window == CrystalEcho::smooth);
+        REQUIRE (d.spread == Approx (0.5f).margin (0.002));
+        REQUIRE (! d.hold);
+        REQUIRE (d.recycleMode == CrystalEcho::stack);
+        REQUIRE (d.attackMs == Approx (5.0f).margin (0.1));
+        REQUIRE (d.releaseMs == Approx (150.0f).margin (0.5));
+        REQUIRE (d.lowCutHz == Approx (20.0f).margin (0.1));
+        REQUIRE (d.highCutHz == Approx (20000.0f).margin (1.0));
+        REQUIRE (d.inDb == Approx (0.0f).margin (0.01));
+        REQUIRE (d.outDb == Approx (0.0f).margin (0.01));
+    }
+    pr.set ("crystal_pitch", -700.0f); pr.set ("crystal_splice", 333.0f); pr.set ("crystal_delay", 450.0f); pr.set ("crystal_recycle", 80.0f);
+    pr.set ("crystal_mix", 65.0f); pr.set ("crystal_thresh", -30.0f); pr.set ("crystal_gateduck", -40.0f); pr.set ("crystal_dir", 2.0f);
+    pr.set ("crystal_density", 5.0f); pr.set ("crystal_spray", 120.0f); pr.set ("crystal_pspray", 300.0f); pr.set ("crystal_quant", 1.0f);
+    pr.set ("crystal_key", 7.0f); pr.set ("crystal_scale", 3.0f); pr.set ("crystal_window", 2.0f); pr.set ("crystal_spread", 80.0f);
+    pr.set ("crystal_hold", 1.0f); pr.set ("crystal_fbmode", 1.0f); pr.set ("crystal_pitch_lr", 25.0f); pr.set ("crystal_splice_lr", -20.0f);
+    pr.set ("crystal_delay_lr", 12.0f); pr.set ("crystal_att", 30.0f); pr.set ("crystal_rel", 500.0f); pr.set ("crystal_lowcut", 200.0f);
+    pr.set ("crystal_highcut", 8000.0f); pr.set ("crystal_in", -6.0f); pr.set ("crystal_out", 3.0f);
+    const auto t = ptfx::params::readCrystal (pr.p.apvts, 120.0);
+    REQUIRE (t.pitchCents == Approx (-700.0f).margin (0.6));
+    REQUIRE (t.spliceMs == Approx (333.0f).margin (1.0));
+    REQUIRE (t.delayMs == Approx (450.0f).margin (1.0));
+    REQUIRE (t.recycle == Approx (0.8f).margin (0.002));
+    REQUIRE (t.mix == Approx (0.65f).margin (0.002));
+    REQUIRE (t.thresholdDb == Approx (-30.0f).margin (0.1));
+    REQUIRE (t.gateDuck == Approx (-0.4f).margin (0.01));
+    REQUIRE (t.direction == CrystalEcho::randomDir);
+    REQUIRE (t.density == Approx (5.0f).margin (0.02));
+    REQUIRE (t.sprayMs == Approx (120.0f).margin (0.6));
+    REQUIRE (t.pitchSprayCents == Approx (300.0f).margin (1.0));
+    REQUIRE (t.quantize);
+    REQUIRE (t.key == 7);
+    REQUIRE (t.scale == CrystalEcho::minorPentatonic);
+    REQUIRE (t.window == CrystalEcho::pluck);
+    REQUIRE (t.spread == Approx (0.8f).margin (0.002));
+    REQUIRE (t.hold);
+    REQUIRE (t.recycleMode == CrystalEcho::clean);
+    REQUIRE (t.pitchLRCents == Approx (25.0f).margin (0.2));
+    REQUIRE (t.spliceLR == Approx (-0.2f).margin (0.002));
+    REQUIRE (t.delayLRMs == Approx (12.0f).margin (0.1));
+    REQUIRE (t.attackMs == Approx (30.0f).margin (0.2));
+    REQUIRE (t.releaseMs == Approx (500.0f).margin (1.0));
+    REQUIRE (t.lowCutHz == Approx (200.0f).margin (1.0));
+    REQUIRE (t.highCutHz == Approx (8000.0f).margin (5.0));
+    REQUIRE (t.inDb == Approx (-6.0f).margin (0.1));
+    REQUIRE (t.outDb == Approx (3.0f).margin (0.1));
+    REQUIRE (ptfx::isBuilt (EffectId::crystal));
+    ui::Header h (pr.p);
+    juce::ComboBox* box = nullptr;
+    for (auto* ch : h.getChildren())
+        if (auto* cb = dynamic_cast<juce::ComboBox*> (ch)) box = cb;
+    REQUIRE (box != nullptr);
+    REQUIRE (box->isItemEnabled (7));
+    // and they reach the running engine: Forward, +1200 cents, Mix 100: a 440 Hz sine comes out an octave up
+    Proc q;
+    q.set ("effect", 6.0f);
+    q.set ("crystal_mix", 100.0f); q.set ("crystal_dir", 0.0f); q.set ("crystal_pitch", 1200.0f); q.set ("crystal_splice", 100.0f);
+    q.set ("crystal_recycle", 0.0f); q.set ("crystal_density", 2.0f);
+    auto out = q.run (sineBuffer (48000.0, 440.0f, 0.3f, 48000));
+    int crossings = 0;
+    for (int i = 24000 + 1; i < 48000; ++i) if (out.getSample (0, i - 1) <= 0.0f && out.getSample (0, i) > 0.0f) ++crossings;
+    const double hz = crossings / 0.5;
+    INFO ("measured " << hz << " Hz");
+    REQUIRE (hz == Approx (880.0).epsilon (0.03));
+}
+
+TEST_CASE ("Crystal: Sync sets Splice and Delay to note values at the host tempo")
+{
+    // the pure mapping: the nearest note value (log distance) whose length is inside the parameter's range
+    using ptfx::params::crystalSyncMs;
+    REQUIRE (crystalSyncMs (180.0f, 100.0, 10.0f, 1000.0f, false) == Approx (200.0f).margin (0.01));   // 1/8 triplet
+    REQUIRE (crystalSyncMs (180.0f, 140.0, 10.0f, 1000.0f, false) == Approx (160.714f).margin (0.01)); // dotted 1/16
+    REQUIRE (crystalSyncMs (560.0f, 120.0, 10.0f, 1000.0f, false) == Approx (500.0f).margin (0.01));   // 1/4 (a bar is out of range)
+    REQUIRE (crystalSyncMs (900.0f, 60.0, 10.0f, 1000.0f, false) == Approx (1000.0f).margin (0.01));   // 1/4 at 60 BPM
+    REQUIRE (crystalSyncMs (450.0f, 100.0, 0.0f, 2000.0f, true) == Approx (450.0f).margin (0.01));     // dotted 1/8 (500 -> 450)
+    REQUIRE (crystalSyncMs (500.0f, 100.0, 0.0f, 2000.0f, true) == Approx (450.0f).margin (0.01));
+    REQUIRE (crystalSyncMs (0.0f, 100.0, 0.0f, 2000.0f, true) == 0.0f);                                 // Delay 0 stays 0
+    REQUIRE (crystalSyncMs (5.0f, 100.0, 0.0f, 2000.0f, true) == 0.0f);                                 // far below the shortest note
+    for (double bpm : { 40.0, 73.0, 120.0, 200.0, 400.0 })
+        for (float ms : { 10.0f, 33.0f, 180.0f, 640.0f, 1000.0f })
+        {
+            const float v = crystalSyncMs (ms, bpm, 10.0f, 1000.0f, false);
+            REQUIRE (v >= 10.0f);
+            REQUIRE (v <= 1000.0f);
+        }
+
+    // in the plug-in: the engine gets the synced value, and follows the host tempo
+    Proc pr;
+    pr.set ("effect", 6.0f);
+    pr.set ("crystal_splice", 180.0f); pr.set ("crystal_delay", 500.0f);
+    auto blocks = [&] (double bpm) { runHosted (pr, juce::AudioBuffer<float> (2, 2048), bpm, 0.0, true); };
+    blocks (100.0);
+    REQUIRE (pr.p.getCrystalSpliceMs() == Approx (180.0f).margin (0.01)); // Sync off: the knob values
+    REQUIRE (pr.p.getCrystalDelayMs() == Approx (500.0f).margin (0.01));
+    pr.set ("crystal_sync", 1.0f);
+    blocks (100.0);
+    REQUIRE (pr.p.getCrystalSpliceMs() == Approx (200.0f).margin (0.01));
+    REQUIRE (pr.p.getCrystalDelayMs() == Approx (450.0f).margin (0.01));
+    blocks (140.0);
+    REQUIRE (pr.p.getCrystalSpliceMs() == Approx (160.714f).margin (0.02));
+    REQUIRE (pr.p.getCrystalDelayMs() == Approx (571.429f).margin (0.02)); // 500 ms at 140 BPM: nearest is the 1/2 triplet (the 1/4 is 428.6)
+    pr.set ("crystal_sync", 0.0f);
+    blocks (140.0);
+    REQUIRE (pr.p.getCrystalSpliceMs() == Approx (180.0f).margin (0.01));
+}
+
+TEST_CASE ("Crystal: latency is 1088 at 48 kHz and lines up with the shared latency")
+{
+    { Proc probe; REQUIRE (probe.p.apvts.getParameter ("crystal_mix") != nullptr); }
+    for (double sr : { 44100.0, 48000.0, 96000.0 })
+    {
+        Proc pr (sr);
+        pr.set ("effect", 6.0f);
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            pr.set ("crystal_mix", pass == 0 ? 0.0f : 40.0f); // Mix 0, then the default
+            pr.silence ((int) sr);
+            INFO ("sr " << sr << " pass " << pass);
+            REQUIRE (pr.p.getLatencySamples() == ProTunezFXToysProcessor::latencyFor (sr));
+            REQUIRE (impulseArrival (pr) == pr.p.getLatencySamples());
+        }
+    }
+}
+
+TEST_CASE ("Crystal: every factory preset loads and plays finite")
+{
+    Proc pr;
+    REQUIRE (pr.p.apvts.getParameter ("crystal_mix") != nullptr);
+    pr.set ("effect", 6.0f);
+    const auto& list = factoryPresets (EffectId::crystal);
+    REQUIRE (list.size() == 10);
+    int found = 0;
+    for (auto* name : { "Octave Sparkle", "Reverse Halo", "In-Key Cloud", "Frozen Grains" })
+        for (const auto& fp : list) if (juce::String (fp.name) == name) ++found;
+    REQUIRE (found == 4);
+    for (const auto& fp : list)
+    {
+        pr.p.presets.load (EffectId::crystal, fp.category, fp.name);
+        INFO (fp.name);
+        REQUIRE (pr.get ("effect") == Approx (6.0f)); // loading never changes the menu
+        auto out = pr.run (sineBuffer (48000.0, 220.0f, 0.3f, 48000));
+        REQUIRE (allFiniteBuf (out));
+        REQUIRE (peakOf (out) < 4.0f);
+        REQUIRE (peakOf (out) > 0.01f);
+    }
 }

@@ -1,6 +1,7 @@
 // The full parameter list: the effect menu plus every effect's controls.
 #pragma once
 #include "../EffectIds.h"
+#include "CrystalParams.h"
 #include "EchoParams.h"
 #include "FreezeParams.h"
 #include "HeatParams.h"
@@ -24,6 +25,7 @@ inline Layout createLayout()
     addTuneParams (L); // after Morph: appended, no host index moves
     addEchoEngineParams (L); // the v0.6 echo_x_ IDs: after Tune, so no host index moves
     addFreezeParams (L); // after the echo_x_ IDs: appended, no host index moves
+    addCrystalParams (L); // after the freeze_ IDs: appended, no host index moves
     return L;
 }
 } // namespace ptfx::params

@@ -164,5 +164,39 @@ int main (int argc, char** argv)
             juce::PNGImageFormat().writeImageToStream (img, os);
         }
     }
+    // Crystal Echo with a vowel-like tone playing (Task 17): the strip shows live grains, Sync on so Splice and Delay read as notes
+    {
+        auto setp = [&] (const char* id, float v) { auto* q = proc.apvts.getParameter (id); q->setValueNotifyingHost (q->convertTo0to1 (v)); };
+        setp ("effect", (float) (int) ptfx::EffectId::crystal);
+        setp ("crystal_sync", 1.0f); setp ("crystal_delay", 300.0f); setp ("crystal_pspray", 900.0f); setp ("crystal_density", 5.0f); setp ("crystal_recycle", 45.0f);
+        juce::AudioBuffer<float> buf (2, 512);
+        juce::MidiBuffer midi;
+        double ph = 0.0;
+        for (int b = 0; b < 400; ++b)
+        {
+            for (int i = 0; i < 512; ++i)
+            {
+                ph += 2.0 * juce::MathConstants<double>::pi * 220.0 / 48000.0;
+                const float v = 0.3f * (float) (std::sin (ph) + 0.5 * std::sin (2.0 * ph) + 0.25 * std::sin (3.0 * ph));
+                buf.setSample (0, i, v); buf.setSample (1, i, v);
+            }
+            proc.processBlock (buf, midi);
+        }
+        for (int tweak = 0; tweak < 2; ++tweak)
+        {
+            std::unique_ptr<juce::AudioProcessorEditor> ed (proc.createEditor());
+            ed->setSize (1000, 600);
+            std::function<void (juce::Component&)> go = [&] (juce::Component& c)
+            {
+                if (auto* v = dynamic_cast<ptfx::ui::EffectView*> (&c)) if (tweak) v->setTweakOpen (true);
+                for (auto* ch : c.getChildren()) go (*ch);
+            };
+            go (*ed);
+            auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 2.0f);
+            juce::FileOutputStream os (out.getChildFile (tweak ? "7-crystal-playing-tweak.png" : "7-crystal-playing.png"));
+            os.setPosition (0); os.truncate();
+            juce::PNGImageFormat().writeImageToStream (img, os);
+        }
+    }
     return 0;
 }

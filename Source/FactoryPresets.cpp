@@ -123,6 +123,21 @@ const std::vector<FactoryPreset> freeze = {
     { "Creative", "Endless Shimmer", { { "freeze_capture", 1500 }, { "freeze_drift", 80 }, { "freeze_tone", 2 }, { "freeze_attack", 1200 }, { "freeze_release", 4000 }, { "freeze_live", 30 }, { "freeze_mix", 80 } } },
 };
 
+// crystal_dir: 0 Forward, 1 Reverse, 2 Random · crystal_scale: 0 Major .. 5 Octaves & 5ths · crystal_key 0 = C · crystal_fbmode 0 Stack, 1 Clean · crystal_window 0 Smooth, 1 Square, 2 Pluck.
+// None of these switches Hold on (crystal_hold): with an empty buffer it would be silent; "Frozen Grains" is a long Recycle wash instead.
+const std::vector<FactoryPreset> crystal = {
+    { "Church Vocal", "Octave Sparkle", { { "crystal_pitch", 1200 }, { "crystal_splice", 120 }, { "crystal_dir", 0 }, { "crystal_density", 3 }, { "crystal_recycle", 20 }, { "crystal_mix", 30 }, { "crystal_spread", 70 } } },
+    { "Church Vocal", "Reverse Halo", { { "crystal_pitch", 0 }, { "crystal_splice", 420 }, { "crystal_dir", 1 }, { "crystal_density", 2 }, { "crystal_recycle", 45 }, { "crystal_mix", 35 }, { "crystal_lowcut", 150 } } },
+    { "Podcast Voice", "Thickener", { { "crystal_pitch", 12 }, { "crystal_splice", 60 }, { "crystal_dir", 0 }, { "crystal_density", 4 }, { "crystal_recycle", 0 }, { "crystal_mix", 15 }, { "crystal_pspray", 15 }, { "crystal_spread", 80 } } },
+    { "Podcast Voice", "Ducked Shimmer", { { "crystal_pitch", 1200 }, { "crystal_splice", 150 }, { "crystal_dir", 0 }, { "crystal_recycle", 30 }, { "crystal_mix", 30 }, { "crystal_thresh", -35 }, { "crystal_gateduck", -60 }, { "crystal_rel", 300 } } },
+    { "Choir", "In-Key Cloud", { { "crystal_pitch", 0 }, { "crystal_splice", 300 }, { "crystal_dir", 0 }, { "crystal_density", 6 }, { "crystal_pspray", 1200 }, { "crystal_quant", 1 }, { "crystal_key", 0 }, { "crystal_scale", 0 }, { "crystal_recycle", 35 }, { "crystal_mix", 45 }, { "crystal_spread", 90 } } },
+    { "Choir", "Fifths Bloom", { { "crystal_pitch", 700 }, { "crystal_splice", 350 }, { "crystal_dir", 0 }, { "crystal_density", 5 }, { "crystal_pspray", 500 }, { "crystal_quant", 1 }, { "crystal_scale", 5 }, { "crystal_recycle", 40 }, { "crystal_mix", 40 }, { "crystal_spread", 85 } } },
+    { "Music", "Shimmer Reverse", { { "crystal_pitch", 1200 }, { "crystal_splice", 170 }, { "crystal_delay", 300 }, { "crystal_dir", 1 }, { "crystal_sync", 1 }, { "crystal_recycle", 45 }, { "crystal_mix", 40 } } },
+    { "Music", "Tempo Grains", { { "crystal_pitch", -1200 }, { "crystal_splice", 200 }, { "crystal_delay", 300 }, { "crystal_dir", 0 }, { "crystal_sync", 1 }, { "crystal_density", 4 }, { "crystal_recycle", 25 }, { "crystal_mix", 35 } } },
+    { "Creative", "Frozen Grains", { { "crystal_pitch", 0 }, { "crystal_splice", 600 }, { "crystal_dir", 2 }, { "crystal_density", 8 }, { "crystal_spray", 300 }, { "crystal_pspray", 300 }, { "crystal_quant", 1 }, { "crystal_scale", 2 }, { "crystal_fbmode", 0 }, { "crystal_recycle", 88 }, { "crystal_mix", 60 }, { "crystal_spread", 100 } } },
+    { "Creative", "Pluck Rain", { { "crystal_pitch", 2400 }, { "crystal_splice", 40 }, { "crystal_dir", 2 }, { "crystal_density", 8 }, { "crystal_spray", 400 }, { "crystal_window", 2 }, { "crystal_recycle", 20 }, { "crystal_mix", 50 }, { "crystal_spread", 100 } } },
+};
+
 const std::vector<FactoryPreset> none;
 } // namespace
 
@@ -136,7 +151,8 @@ const std::vector<FactoryPreset>& factoryPresets (EffectId e)
         case EffectId::morph: return morph;
         case EffectId::tune:  return tune;
         case EffectId::freeze: return freeze;
-        case EffectId::wider: case EffectId::filter: case EffectId::crystal: case EffectId::space:
+        case EffectId::crystal: return crystal;
+        case EffectId::wider: case EffectId::filter: case EffectId::space:
         default:              return none;
     }
 }

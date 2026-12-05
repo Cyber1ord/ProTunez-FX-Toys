@@ -2,6 +2,7 @@
 
 #include "DSP/Echo.h"
 #include "DSP/Freeze.h"
+#include "DSP/Grains.h"
 #include "DSP/Heat.h"
 #include "DSP/Morph.h"
 #include <array>
@@ -104,6 +105,24 @@ public:
     int getFreezeRepeat() const { return freeze.stutter().repeatIndex(); }
     float getFreezeEnvelope() const { return freeze.spectral().envelope(); }
 
+    /** Crystal Echo's Splice and Delay as last pushed to the engine (after Sync). */
+    float getCrystalSpliceMs() const { return crystalSpliceMs.load (std::memory_order_relaxed); }
+    float getCrystalDelayMs() const { return crystalDelayMs.load (std::memory_order_relaxed); }
+    /** The host tempo of the last block (120 until a host gives one), for the Sync readouts. */
+    float getHostBpm() const { return hostBpmShown.load (std::memory_order_relaxed); }
+    /** Crystal Echo's live grains for the screen (any thread): up to kCrystalDots of channel 0 as { position through the grain 0..1, cents }. */
+    static constexpr int kCrystalDots = 64;
+    int getCrystalDots (ptfx::CrystalEcho::GrainInfo* out, int maxN) const
+    {
+        const int n = std::min ({ maxN, kCrystalDots, crystalDotCount.load (std::memory_order_relaxed) });
+        for (int i = 0; i < n; ++i)
+        {
+            const auto v = crystalDots[(size_t) i].load (std::memory_order_relaxed);
+            out[i] = { (float) (v & 0xFFFFu) / 65535.0f, (float) (int) (v >> 16) - 8192.0f };
+        }
+        return n;
+    }
+
     /** Echo's custom rhythm pattern (from the Rhythm editor). Message thread only. */
     void setEchoPattern (const ptfx::RhythmPattern& p);
     ptfx::RhythmPattern getEchoPattern() const;
@@ -147,6 +166,11 @@ private:
     ptfx::Morph morph;
     ptfx::Tune tune;
     ptfx::Freeze freeze;
+    ptfx::CrystalEcho crystal;
+    double hostBpm = 120.0;                         // audio thread: the host tempo of this block (Crystal Sync)
+    std::atomic<float> hostBpmShown { 120.0f }, crystalSpliceMs { 180.0f }, crystalDelayMs { 0.0f };
+    std::array<std::atomic<std::uint32_t>, kCrystalDots> crystalDots {};
+    std::atomic<int> crystalDotCount { 0 };
     int freezeKeys = 0;       // keys held (audio thread)
     bool freezeStWas = false; // Stutter On at the last block (audio thread): its rising edge is the Hold trigger
     void loadGraphFromState();

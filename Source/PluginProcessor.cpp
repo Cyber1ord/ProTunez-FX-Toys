@@ -40,7 +40,8 @@ Effect* ProTunezFXToysProcessor::engine (EffectId e)
         case EffectId::morph: return &morph;
         case EffectId::tune:  return &tune;
         case EffectId::freeze: return &freeze;
-        case EffectId::wider: case EffectId::filter: case EffectId::crystal: case EffectId::space:
+        case EffectId::crystal: return &crystal;
+        case EffectId::wider: case EffectId::filter: case EffectId::space:
         default:              return nullptr; // not built yet: passes audio through
     }
 }
@@ -88,7 +89,15 @@ void ProTunezFXToysProcessor::pushParams (EffectId e)
             break;
         }
         case EffectId::freeze: freeze.setParams (params::readFreeze (apvts)); break;
-        case EffectId::wider: case EffectId::filter: case EffectId::crystal: case EffectId::space:
+        case EffectId::crystal:
+        {
+            const auto cp = params::readCrystal (apvts, hostBpm); // Sync: Splice and Delay as note values at the host tempo
+            crystalSpliceMs.store (cp.spliceMs, std::memory_order_relaxed);
+            crystalDelayMs.store (cp.delayMs, std::memory_order_relaxed);
+            crystal.setParams (cp);
+            break;
+        }
+        case EffectId::wider: case EffectId::filter: case EffectId::space:
         default: break;
     }
 }
@@ -146,6 +155,8 @@ void ProTunezFXToysProcessor::processBlock (juce::AudioBuffer<float>& buffer, ju
             tr.playing = pos->getIsPlaying();
         }
     const double bpm = tr.bpm;
+    hostBpm = bpm;
+    hostBpmShown.store ((float) bpm, std::memory_order_relaxed);
     for (int i = 0; i < kNumEffects; ++i)
         if (auto* e = engine ((EffectId) i)) { e->setTempo (bpm); e->setTransport (tr); }
     tune.setGraph (graphHandover.begin()); // the note list stays valid until end() at the end of the block
@@ -198,6 +209,21 @@ void ProTunezFXToysProcessor::processBlock (juce::AudioBuffer<float>& buffer, ju
         freezeStWas = stOn;
     }
     for (int done = 0; done < n; done += kChunk) processChunk (l + done, r + done, std::min (kChunk, n - done));
+
+    if (getRunningEffect() == EffectId::crystal)
+    {
+        // the live grains of the left channel for the screen: position through the grain (16 bit) and cents (+8192, 16 bit)
+        CrystalEcho::GrainInfo gi[kCrystalDots];
+        const int k = crystal.grainInfo (0, gi, kCrystalDots);
+        for (int i = 0; i < k; ++i)
+        {
+            const auto pos = (std::uint32_t) std::lround (juce::jlimit (0.0f, 1.0f, gi[i].pos) * 65535.0f);
+            const auto cts = (std::uint32_t) juce::jlimit (0, 16383, (int) std::lround (gi[i].cents) + 8192);
+            crystalDots[(size_t) i].store (pos | (cts << 16), std::memory_order_relaxed);
+        }
+        crystalDotCount.store (k, std::memory_order_relaxed);
+    }
+    else crystalDotCount.store (0, std::memory_order_relaxed);
 
     float pout = 0.0f;
     for (int i = 0; i < n; ++i) pout = std::max (pout, std::max (std::fabs (l[i]), std::fabs (r[i])));
