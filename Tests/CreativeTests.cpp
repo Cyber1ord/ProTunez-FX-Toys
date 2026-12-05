@@ -2,6 +2,7 @@
 #include "../Source/DSP/Echo.h"
 #include "../Source/DSP/Fft.h"
 #include "../Source/DSP/Freeze.h"
+#include "../Source/DSP/Grains.h"
 #include "../Source/DSP/SpectralFreeze.h"
 #include "../Source/DSP/SincReader.h"
 #include "../Source/DSP/Stutter.h"
@@ -1054,5 +1055,362 @@ TEST_CASE ("Freeze with stutter: latency 0, silent after release, finite at 44.1
         REQUIRE (allFinite (body));
         REQUIRE (fz.stutter().outOfSliceReads() == 0);
         REQUIRE (rms (body.l, 24000, 48000) > 0.05f);
+    }
+}
+
+// ================================================================ Crystal Echo granular engine (v0.6 Task 16)
+namespace
+{
+CrystalEcho::Params crParams()
+{
+    CrystalEcho::Params p;
+    p.pitchCents = 0.0f; p.spliceMs = 100.0f; p.delayMs = 0.0f; p.recycle = 0.0f; p.mix = 1.0f; p.thresholdDb = -60.0f; p.gateDuck = 0.0f;
+    p.direction = CrystalEcho::forward; p.density = 2.0f; p.sprayMs = 0.0f; p.pitchSprayCents = 0.0f; p.quantize = false;
+    p.spread = 0.0f; p.hold = false; p.recycleMode = CrystalEcho::stack;
+    return p;
+}
+
+Stereo runCr (const CrystalEcho::Params& p, Stereo s, double sr, CrystalEcho* keep = nullptr)
+{
+    CrystalEcho local;
+    CrystalEcho& e = keep ? *keep : local;
+    e.setParams (p); e.prepare (sr, kBlock);
+    run (e, s);
+    return s;
+}
+
+/** Frequency of the strongest line near f0 (+-4 %) in v[from, from + n): Hann DFT on a 0.25 Hz grid. */
+double lineHz (const std::vector<float>& v, size_t from, size_t n, double sr, double f0)
+{
+    auto pk = spectralPeaks (v, from, from + n, sr, (float) (f0 * 0.96), (float) (f0 * 1.04));
+    return pk.empty() ? 0.0 : (double) pk[0].hz;
+}
+
+/** Largest bin amplitude of a Hann-windowed 65536-point FFT of v[from, from + 65536), as a fraction of `ref`. */
+double fftMaxAmp (const std::vector<float>& v, size_t from, double ref, double* atHz = nullptr, double sr = 48000.0)
+{
+    static Fft fft; static bool ready = false;
+    if (! ready) { fft.prepare (65536); ready = true; }
+    std::vector<float> re (65536), im (65536, 0.0f);
+    double ws = 0.0;
+    for (int i = 0; i < 65536; ++i) { const double h = 0.5 - 0.5 * std::cos (kTwoPi * i / 65536.0); re[(size_t) i] = (float) (h * v[from + (size_t) i]); ws += h; }
+    fft.forward (re.data(), im.data());
+    double best = 0.0; int bk = 0;
+    for (int k = 1; k < 32768; ++k) { const double m = std::sqrt ((double) re[(size_t) k] * re[(size_t) k] + (double) im[(size_t) k] * im[(size_t) k]); if (m > best) { best = m; bk = k; } }
+    if (atHz) *atHz = bk * sr / 65536.0;
+    return 2.0 * best / ws / ref;
+}
+
+/** Local maxima above `floorDb` re the strongest of a Blackman-Harris windowed, zero-padded 65536-point FFT of v[from, from + n); frequencies refined by a parabola on the dB values. */
+std::vector<double> bhPeaks (const std::vector<float>& v, size_t from, size_t n, double sr, double floorDb, double loHz = 60.0, double hiHz = 9000.0)
+{
+    static Fft fft; static bool ready = false;
+    if (! ready) { fft.prepare (65536); ready = true; }
+    std::vector<float> re (65536, 0.0f), im (65536, 0.0f);
+    for (size_t i = 0; i < n; ++i)
+    {
+        const double x = kTwoPi * (double) i / (double) (n - 1);
+        const double w = 0.35875 - 0.48829 * std::cos (x) + 0.14128 * std::cos (2 * x) - 0.01168 * std::cos (3 * x);
+        re[i] = (float) (w * v[from + i]);
+    }
+    fft.forward (re.data(), im.data());
+    std::vector<double> db (32768);
+    double mx = 1.0e-30;
+    for (int k = 0; k < 32768; ++k) { db[(size_t) k] = std::sqrt ((double) re[(size_t) k] * re[(size_t) k] + (double) im[(size_t) k] * im[(size_t) k]); mx = std::max (mx, db[(size_t) k]); }
+    for (auto& d : db) d = 20.0 * std::log10 (d / mx + 1.0e-12);
+    std::vector<double> hz;
+    const int lo = (int) (loHz * 65536.0 / sr), hi = std::min (32766, (int) (hiHz * 65536.0 / sr));
+    for (int k = std::max (1, lo); k <= hi; ++k)
+        if (db[(size_t) k] > floorDb && db[(size_t) k] > db[(size_t) k - 1] && db[(size_t) k] >= db[(size_t) k + 1])
+        {
+            const double a = db[(size_t) k - 1], b = db[(size_t) k], c = db[(size_t) k + 1];
+            const double off = 0.5 * (a - c) / (a - 2 * b + c);
+            hz.push_back (((double) k + off) * sr / 65536.0);
+        }
+    return hz;
+}
+
+bool onCMajor (double hz, double tol)
+{
+    static const int deg[7] = { 0, 2, 4, 5, 7, 9, 11 };
+    for (int m = 24; m < 120; ++m)
+    {
+        bool in = false;
+        for (int d : deg) in = in || (m % 12) == d;
+        if (! in) continue;
+        const double f = 440.0 * std::pow (2.0, (m - 69) / 12.0);
+        if (std::fabs (hz / f - 1.0) <= tol) return true;
+    }
+    return false;
+}
+} // namespace
+
+TEST_CASE ("Grains: Pitch moves a sine by the set cents")
+{
+    constexpr double sr = 48000.0;
+    Stereo in = sineFs (4 * 48000, 1000.0f, 0.5f, sr);
+    for (float cents : { 1200.0f, -700.0f, 2400.0f, 1900.0f, -2400.0f })
+    {
+        CrystalEcho::Params p = crParams(); p.pitchCents = cents;
+        Stereo out = runCr (p, in, sr);
+        const double want = 1000.0 * std::pow (2.0, (double) cents / 1200.0);
+        const double got = lineHz (out.l, 2 * 48000, 48000, sr, want);
+        std::printf ("Crystal pitch %+.0f cents: %.2f Hz (want %.2f)\n", (double) cents, got, want);
+        INFO ("cents " << cents << " got " << got << " want " << want);
+        REQUIRE (std::fabs (got / want - 1.0) < 0.005);
+        REQUIRE (peak (out.l, 2 * 48000) > 0.3f);
+    }
+}
+
+TEST_CASE ("Grains: the window sum is constant, so a steady tone has no grain buzz")
+{
+    constexpr double sr = 48000.0;
+    const size_t onset = 24000;
+    Stereo in (4 * 48000);
+    {
+        Stereo t = sineFs (4 * 48000, 440.0f, 0.5f, sr);
+        for (size_t i = onset; i < in.l.size(); ++i) in.l[i] = in.r[i] = t.l[i];
+    }
+    struct Case { int window; float density; };
+    std::vector<Case> cases;
+    for (float d : { 1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f, 1.5f, 2.5f, 3.7f }) cases.push_back ({ CrystalEcho::smooth, d });
+    for (float d : { 3.0f, 4.0f, 8.0f }) cases.push_back ({ CrystalEcho::square, d });
+    for (float d : { 4.0f, 8.0f }) cases.push_back ({ CrystalEcho::pluck, d });
+    for (const Case& c : cases)
+    {
+        CrystalEcho::Params p = crParams(); p.density = c.density; p.window = c.window;
+        Stereo out = runCr (p, in, sr);
+        INFO ("window " << c.window << " density " << c.density);
+        // the wet is a delayed copy of the input: first sound at least the interpolator half-width after the onset
+        size_t first = onset;
+        while (first < out.l.size() && std::fabs (out.l[first]) < 1.0e-4f) ++first;
+        const int d0 = (int) first - (int) onset - 1;
+        REQUIRE (d0 >= 20);
+        // 5 ms RMS envelope over 1.5 s .. 3.5 s
+        const size_t blk = (size_t) (0.005 * sr);
+        double lo = 1.0e9, hi = 0.0;
+        for (size_t a = (size_t) (1.5 * sr); a + blk <= (size_t) (3.5 * sr); a += blk)
+        {
+            const double r = rms (out.l, a, a + blk);
+            lo = std::min (lo, r); hi = std::max (hi, r);
+        }
+        const double varDb = 20.0 * std::log10 (hi / std::max (lo, 1.0e-9));
+        std::printf ("Crystal window %d density %.1f: envelope variation %.3f dB, delay %d\n", c.window, (double) c.density, varDb, d0);
+        REQUIRE (varDb < 1.0);
+    }
+}
+
+TEST_CASE ("Grains: Quantize puts every grain on a scale note")
+{
+    constexpr double sr = 48000.0;
+    const size_t S = 19200; // 400 ms
+    Stereo in = sineFs (26 * (int) S, 300.0f, 0.5f, sr);
+    CrystalEcho::Params p = crParams();
+    p.spliceMs = 400.0f; p.density = 1.0f; p.pitchSprayCents = 1200.0f; p.quantize = true; p.key = 0; p.scale = CrystalEcho::major;
+    Stereo out = runCr (p, in, sr);
+    int worst = 0;
+    std::vector<int> notes;
+    for (size_t k = 2; k < 25; ++k)
+    {
+        const size_t from = k * S + 2400, n = S - 4800;
+        const auto pk = bhPeaks (out.l, from, n, sr, -40.0);
+        INFO ("grain " << k << " peaks " << pk.size());
+        REQUIRE (! pk.empty());
+        for (double hz : pk)
+        {
+            INFO ("grain " << k << " peak " << hz << " Hz");
+            REQUIRE (onCMajor (hz, 0.005));
+            notes.push_back ((int) std::lround (69.0 + 12.0 * std::log2 (hz / 440.0)));
+        }
+        worst = std::max (worst, (int) pk.size());
+    }
+    std::sort (notes.begin(), notes.end());
+    notes.erase (std::unique (notes.begin(), notes.end()), notes.end());
+    std::printf ("Crystal quantize: %zu different notes over 23 grains, most peaks in a grain %d\n", notes.size(), worst);
+    REQUIRE (notes.size() >= 6);
+}
+
+TEST_CASE ("Grains: Reverse plays each splice backwards")
+{
+    constexpr double sr = 48000.0;
+    const size_t S = 4800;
+    const int n = 6 * 48000;
+    Stereo in (n);
+    for (int i = 0; i < n; ++i)
+    {
+        const double t = (double) i / sr;
+        in.l[(size_t) i] = in.r[(size_t) i] = 0.5f * (float) std::sin (kTwoPi * (300.0 * t + 0.5 * (5700.0 / 6.0) * t * t));
+    }
+    CrystalEcho::Params p = crParams(); p.direction = CrystalEcho::reverse; p.density = 1.0f;
+    Stereo out = runCr (p, in, sr);
+    for (size_t k = 3; k < 50; k += 4)
+    {
+        double best = -1.0; int bd = -1;
+        for (int d = 0; d <= 300; ++d)
+        {
+            double sxy = 0, sxx = 0, syy = 0;
+            for (size_t t = S / 10; t < S - S / 10; ++t)
+            {
+                const double a = out.l[k * S + t], b = in.l[k * S - (size_t) d - t];
+                sxy += a * b; sxx += a * a; syy += b * b;
+            }
+            const double c = sxy / std::sqrt (sxx * syy + 1.0e-30);
+            if (c > best) { best = c; bd = d; }
+        }
+        INFO ("grain " << k << " best delay " << bd);
+        REQUIRE (best > 0.9);
+    }
+}
+
+TEST_CASE ("Grains: Recycle keeps the highs over 8 passes")
+{
+    constexpr double sr = 48000.0;
+    const double T = (12000.0 + 21.0) / sr; // Delay 250 ms plus the interpolator's minimum delay
+    CrystalEcho::Params p = crParams(); p.delayMs = 250.0f; p.spliceMs = 100.0f; p.recycle = 0.8f; p.recycleMode = CrystalEcho::clean;
+    Stereo in = noiseBurst ((int) (sr * 9.5 * T + sr * 2.0), sr);
+    const double t0 = tiltDb (in.l, (size_t) ((kBurstStart - 0.010) * sr), sr);
+    Stereo out = runCr (p, in, sr);
+    const size_t blk = (size_t) (kBurstLen * sr);
+    const double first = rms (out.l, (size_t) ((kBurstStart + T) * sr), (size_t) ((kBurstStart + T) * sr) + blk);
+    REQUIRE (first > 0.01);
+    for (int k = 1; k <= 8; ++k)
+    {
+        const size_t a = (size_t) ((kBurstStart + k * T) * sr);
+        const double lvl = rms (out.l, a, a + blk);
+        const double drop = t0 - tiltDb (out.l, (size_t) ((kBurstStart + k * T - 0.010) * sr), sr);
+        std::printf ("Crystal recycle pass %d: level %.2f dB re pass 1 (want %.2f), tilt drop %.3f dB\n", k, 20.0 * std::log10 (lvl / first), 20.0 * std::log10 (std::pow (0.8, k - 1)), drop);
+        INFO ("pass " << k);
+        REQUIRE (lvl > 0.0f);
+        REQUIRE (std::fabs (20.0 * std::log10 (lvl / first) - 20.0 * std::log10 (std::pow (0.8, k - 1))) < 1.0);
+        REQUIRE (drop <= 0.5 * k);
+    }
+}
+
+TEST_CASE ("Grains: up-shifted grains do not alias and never read the future")
+{
+    {
+        // 44.1 kHz: 15 kHz at +700 cents would land at 22.5 kHz, above Nyquist; the anti-alias filter removes it
+        constexpr double sr = 44100.0;
+        Stereo in = sineFs (3 * 44100, 15000.0f, 0.5f, sr);
+        CrystalEcho::Params p = crParams(); p.pitchCents = 700.0f;
+        Stereo out = runCr (p, in, sr);
+        double at = 0.0;
+        const double amp = fftMaxAmp (out.l, 44100 + 4096, 0.5, &at, sr);
+        const double db = 20.0 * std::log10 (amp + 1.0e-12);
+        std::printf ("Crystal alias: loudest line %.1f Hz at %.1f dB re the input\n", at, db);
+        REQUIRE (db < -60.0);
+    }
+    {
+        // a lone click: nothing may answer it at the same sample (a grain cannot read the write head), and the counter stays 0
+        constexpr double sr = 48000.0;
+        const size_t t0 = 30000;
+        Stereo in (3 * 48000);
+        in.l[t0] = in.r[t0] = 1.0f;
+        for (int dir : { (int) CrystalEcho::forward, (int) CrystalEcho::reverse, (int) CrystalEcho::randomDir })
+            for (float cents : { 1200.0f, 2400.0f })
+            {
+                CrystalEcho::Params p = crParams(); p.pitchCents = cents; p.spliceMs = 300.0f; p.direction = dir; p.density = 4.0f; p.pitchSprayCents = 600.0f; p.sprayMs = 100.0f;
+                CrystalEcho e;
+                Stereo out = runCr (p, in, sr, &e);
+                INFO ("dir " << dir << " cents " << cents);
+                REQUIRE (out.l[t0] == 0.0f);
+                REQUIRE (e.futureReads() == 0);
+                REQUIRE (e.droppedGrains() == 0);
+            }
+    }
+}
+
+TEST_CASE ("Grains: Gate and Duck follow the input")
+{
+    constexpr double sr = 48000.0;
+    Stereo in (6 * 48000);
+    {
+        Stereo t = sineFs (6 * 48000, 1000.0f, 1.0f, sr);
+        for (size_t i = 0; i < in.l.size(); ++i)
+        {
+            const double s = (double) i / sr;
+            const float a = (s >= 2.0 && s < 4.0) ? 0.001f : 0.5f;
+            in.l[i] = in.r[i] = a * t.l[i];
+        }
+    }
+    CrystalEcho::Params p = crParams(); p.spliceMs = 50.0f; p.thresholdDb = -30.0f; p.attackMs = 5.0f; p.releaseMs = 50.0f;
+    Stereo base = runCr (p, in, sr);
+    p.gateDuck = -1.0f;
+    Stereo duck = runCr (p, in, sr);
+    p.gateDuck = 1.0f;
+    Stereo gate = runCr (p, in, sr);
+    auto win = [&] (const Stereo& s, double a, double b) { return (double) rms (s.l, (size_t) (a * sr), (size_t) (b * sr)); };
+    auto db = [] (double a, double b) { return 20.0 * std::log10 ((a + 1.0e-12) / (b + 1.0e-12)); };
+    const double dA = db (win (duck, 1.0, 1.8), win (base, 1.0, 1.8)), dQ = db (win (duck, 3.0, 3.8), win (base, 3.0, 3.8));
+    const double gA = db (win (gate, 1.0, 1.8), win (base, 1.0, 1.8)), gQ = db (win (gate, 3.0, 3.8), win (base, 3.0, 3.8));
+    const double dB = db (win (duck, 5.0, 5.8), win (base, 5.0, 5.8)), gB = db (win (gate, 5.0, 5.8), win (base, 5.0, 5.8));
+    std::printf ("Crystal Duck -100: above %.1f dB, below %.1f dB, above again %.1f dB; Gate +100: above %.1f dB, below %.1f dB, above again %.1f dB\n", dA, dQ, dB, gA, gQ, gB);
+    REQUIRE (win (base, 1.0, 1.8) > 0.1);
+    REQUIRE (dA <= -20.0);
+    REQUIRE (dB <= -20.0);
+    REQUIRE (std::fabs (dQ) < 1.0);
+    REQUIRE (gQ <= -40.0);
+    REQUIRE (std::fabs (gA) < 1.0);
+    REQUIRE (std::fabs (gB) < 1.0);
+}
+
+TEST_CASE ("Grains: densest setting under 250 ms per second, no dropped grains, silent and finite at 44.1/48/96")
+{
+    {
+        // exact silence in: exact silence out
+        Stereo in (48000);
+        CrystalEcho::Params p = crParams(); p.density = 8.0f; p.spliceMs = 30.0f; p.pitchCents = 2400.0f; p.recycle = 0.9f;
+        Stereo out = runCr (p, in, 48000.0);
+        REQUIRE (peak (out.l) == 0.0f);
+        REQUIRE (peak (out.r) == 0.0f);
+    }
+    for (double sr : { 44100.0, 48000.0, 96000.0 })
+    {
+        INFO ("sr " << sr);
+        {
+            // extreme settings stay finite
+            Stereo in = whiteFs ((int) (2 * sr), 0.5f, sr);
+            CrystalEcho::Params p = crParams(); p.density = 8.0f; p.spliceMs = 30.0f; p.pitchCents = 2400.0f; p.sprayMs = 500.0f; p.pitchSprayCents = 1200.0f;
+            p.recycle = 1.0f; p.direction = CrystalEcho::randomDir; p.quantize = true; p.spread = 1.0f; p.mix = 0.5f; p.spliceLR = 0.5f; p.pitchLRCents = 100.0f; p.delayLRMs = 50.0f;
+            CrystalEcho e;
+            Stereo out = runCr (p, in, sr, &e);
+            REQUIRE (allFinite (out));
+            REQUIRE (peak (out.l) < 8.0f);
+            REQUIRE (e.droppedGrains() == 0);
+            REQUIRE (e.futureReads() == 0);
+        }
+        {
+            // a burst, then 5 s of nothing: the recycled sound dies away to exact silence
+            Stereo in (0);
+            in = whiteFs ((int) (6.0 * sr), 0.4f, sr);
+            for (size_t i = (size_t) (0.5 * sr); i < in.l.size(); ++i) in.l[i] = in.r[i] = 0.0f;
+            CrystalEcho::Params p = crParams(); p.pitchCents = 1200.0f; p.recycle = 0.5f; p.mix = 0.5f;
+            Stereo out = runCr (p, in, sr);
+            REQUIRE (allFinite (out));
+            float tail = 0.0f;
+            for (size_t i = (size_t) (5.0 * sr); i < out.l.size(); ++i) tail = std::max (tail, std::max (std::fabs (out.l[i]), std::fabs (out.r[i])));
+            REQUIRE (tail < 1.0e-6f);
+        }
+    }
+    {
+        // CPU: 1 s of stereo at 48 kHz, densest grains, Pitch +2400, Spray 500, Recycle 90 %, random direction, Quantize on
+        constexpr double sr = 48000.0;
+        Stereo in = pinkFs (3 * 48000, 0.3f);
+        CrystalEcho::Params p = crParams(); p.density = 8.0f; p.spliceMs = 30.0f; p.pitchCents = 2400.0f; p.sprayMs = 500.0f; p.recycle = 0.9f;
+        p.direction = CrystalEcho::randomDir; p.quantize = true; p.mix = 0.5f; p.spread = 0.5f;
+        CrystalEcho e; e.setParams (p); e.prepare (sr, kBlock);
+        Stereo head (2 * 48000), body (48000);
+        std::copy (in.l.begin(), in.l.begin() + 2 * 48000, head.l.begin()); std::copy (in.r.begin(), in.r.begin() + 2 * 48000, head.r.begin());
+        std::copy (in.l.begin() + 2 * 48000, in.l.end(), body.l.begin()); std::copy (in.r.begin() + 2 * 48000, in.r.end(), body.r.begin());
+        run (e, head);
+        const auto t0 = std::chrono::steady_clock::now();
+        run (e, body);
+        const double ms = std::chrono::duration<double, std::milli> (std::chrono::steady_clock::now() - t0).count();
+        std::printf ("Crystal Echo densest setting: %.1f ms per second (target 80, guard 250 / 500 on CI), dropped %d\n", ms, e.droppedGrains());
+        INFO ("took " << ms << " ms");
+        REQUIRE (ms < (std::getenv ("CI") ? 500.0 : 250.0));
+        REQUIRE (e.droppedGrains() == 0);
+        REQUIRE (allFinite (body));
+        REQUIRE (rms (body.l, 24000, 48000) > 0.01f);
     }
 }
