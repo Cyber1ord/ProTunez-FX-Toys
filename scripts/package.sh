@@ -10,8 +10,22 @@ ID="com.revivalistsmedia.protunezfxtoys"
 STAGE="$(mktemp -d)"
 mkdir -p dist
 
+IR_FILES="01-steel-plate.flac 02-gold-foil-plate.flac 03-studio-plate-a.flac 04-studio-plate-b.flac 05-studio-plate-c.flac 06-room.flac 07-hall.flac 08-cathedral.flac PROVENANCE.txt"
+
+# The bundled Space IRs are copied into every bundle by the build (POST_BUILD, CMakeLists.txt). Stop if any is missing (before signing).
+require_irs() { # require_irs <bundle>
+    local f
+    for f in $IR_FILES; do
+        if [ ! -s "$1/Contents/Resources/IRs/$f" ]; then
+            echo "error: $1 has no Contents/Resources/IRs/$f (rebuild with the ptfx_irs target)" >&2
+            exit 1
+        fi
+    done
+}
+
 stage() { # stage <bundle> <install folder> <pkg id suffix>
     local root="$STAGE/$3/root"
+    require_irs "$1"
     mkdir -p "$root"
     cp -R "$1" "$root/"
     # Ad-hoc signature so Apple Silicon will load it.

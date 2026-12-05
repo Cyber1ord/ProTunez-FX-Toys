@@ -1,8 +1,11 @@
 // Tests that need JUCE: presets, A/B, revert. Uses the real parameter layout.
 #include "../Source/Params/Layout.h"
+#include "../Source/DSP/BundledIrs.h"
+#include "../Source/IrLibrary.h"
 #include "../Source/IrLoader.h"
 #include "../Source/PresetManager.h"
 #include "../Source/UI/TuneGraphView.h"
+#include "../tools/RenderIRs.h"
 #include "Golden.h"
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -2240,4 +2243,190 @@ TEST_CASE ("IR loader: the loader thread hands kernels to Space and every replac
     feed (1.5);
     ld.pump (sp);
     REQUIRE (ld.ownedKernels() <= 2);
+}
+
+// ---------------------------------------------------------------- Task 20: bundled IRs
+namespace
+{
+constexpr juce::int64 kMiB = 1024 * 1024;
+
+/** One render of all 8 IRs per test run (about 10 s of work), shared by the tests below. */
+const juce::File& renderedIrFolder()
+{
+    static juce::TemporaryFile holder;
+    static bool done = false;
+    if (! done)
+    {
+        done = true;
+        juce::String err;
+        const bool ok = ptfx::tools::renderAll (holder.getFile(), PTFX_VERSION, err);
+        INFO (err);
+        REQUIRE (ok);
+    }
+    return holder.getFile();
+}
+
+std::vector<std::vector<float>> decodeFlac (const juce::File& f, double& rate, int& channels, int& bits)
+{
+    juce::AudioFormatManager fm;
+    fm.registerBasicFormats();
+    std::unique_ptr<juce::AudioFormatReader> rd (fm.createReaderFor (f));
+    std::vector<std::vector<float>> out;
+    if (rd == nullptr) { rate = 0; channels = 0; bits = 0; return out; }
+    rate = rd->sampleRate; channels = (int) rd->numChannels; bits = (int) rd->bitsPerSample;
+    juce::AudioBuffer<float> b (channels, (int) rd->lengthInSamples);
+    rd->read (&b, 0, (int) rd->lengthInSamples, 0, true, true);
+    for (int c = 0; c < channels; ++c) out.emplace_back (b.getReadPointer (c), b.getReadPointer (c) + b.getNumSamples());
+    return out;
+}
+}
+
+TEST_CASE ("RenderIRs: writes 8 FLAC files in space_ir order and a provenance file")
+{
+    juce::ScopedJuceInitialiser_GUI gui;
+    const auto folder = renderedIrFolder();
+    for (int i = 0; i < ptfx::kBundledIrCount; ++i)
+    {
+        const auto& d = ptfx::bundledIrDef (i);
+        INFO (d.file);
+        REQUIRE (juce::String (d.file).startsWith (juce::String::formatted ("%02d-", i + 1)));
+        const auto f = folder.getChildFile (d.file);
+        REQUIRE (f.existsAsFile());
+        double rate; int ch, bits;
+        const auto pcm = decodeFlac (f, rate, ch, bits);
+        REQUIRE (rate == 48000.0);
+        REQUIRE (ch == 2);
+        REQUIRE (bits == 24);
+        REQUIRE (pcm[0].size() == (size_t) std::llround (ptfx::bundledIrSeconds (i) * 48000.0));
+    }
+    const auto prov = folder.getChildFile ("PROVENANCE.txt");
+    REQUIRE (prov.existsAsFile());
+    const auto text = prov.loadFileAsString();
+    REQUIRE (text.contains ("no third-party recordings"));
+    REQUIRE (text.contains (PTFX_VERSION));
+    REQUIRE (text.contains ("same licence as the plug-in"));
+    for (int i = 0; i < ptfx::kBundledIrCount; ++i)
+    {
+        const auto& d = ptfx::bundledIrDef (i);
+        const int at = text.indexOf (d.file);
+        INFO (d.file);
+        REQUIRE (at >= 0);
+        const int next = text.indexOfChar (at, '\n');
+        const int end = text.indexOf (next, "\n\n") < 0 ? text.length() : text.indexOf (next, "\n\n");
+        const auto block = text.substring (at, end);
+        REQUIRE (block.contains (d.plate ? "Engine: Plate" : "Engine: FdnRoom"));
+        REQUIRE (block.contains ("Settings:"));
+        REQUIRE (block.contains ("Seed:"));
+        REQUIRE (block.contains (d.name));
+        REQUIRE (block.contains ("Version: " PTFX_VERSION));
+    }
+}
+
+TEST_CASE ("Bundled IRs: each file is <= 2 MB and all files together <= 8 MB")
+{
+    juce::ScopedJuceInitialiser_GUI gui;
+    const auto folder = renderedIrFolder();
+    juce::int64 total = 0;
+    for (int i = 0; i < ptfx::kBundledIrCount; ++i)
+    {
+        const auto f = folder.getChildFile (ptfx::bundledIrDef (i).file);
+        REQUIRE (f.existsAsFile());
+        const auto sz = f.getSize();
+        std::printf ("%s: %lld bytes\n", ptfx::bundledIrDef (i).file, (long long) sz);
+        REQUIRE (sz > 0);
+        REQUIRE (sz <= 2 * kMiB);
+        total += sz;
+    }
+    const auto prov = folder.getChildFile ("PROVENANCE.txt");
+    REQUIRE (prov.existsAsFile());
+    total += prov.getSize();
+    std::printf ("total with PROVENANCE.txt: %lld bytes\n", (long long) total);
+    REQUIRE (total <= 8 * kMiB);
+}
+
+TEST_CASE ("Bundled IRs: every bundled file is our own render")
+{
+    juce::ScopedJuceInitialiser_GUI gui;
+    const auto folder = renderedIrFolder();
+    for (int i = 0; i < ptfx::kBundledIrCount; ++i)
+    {
+        const auto& d = ptfx::bundledIrDef (i);
+        INFO (d.file);
+        double rate; int ch, bits;
+        const auto pcm = decodeFlac (folder.getChildFile (d.file), rate, ch, bits);
+        REQUIRE (pcm.size() == 2);
+        std::vector<float> l, r;
+        ptfx::renderBundledIr (i, 48000.0, l, r);
+        REQUIRE (pcm[0].size() == l.size());
+        double worst = 0.0;
+        for (size_t k = 0; k < l.size(); ++k)
+            worst = std::max ({ worst, (double) std::fabs (pcm[0][k] - l[k]), (double) std::fabs (pcm[1][k] - r[k]) });
+        std::printf ("%s: max difference to a fresh render %.3g (bound %.3g)\n", d.file, worst, 1.5 * std::pow (2.0, -23.0));
+        REQUIRE (worst <= 1.5 * std::pow (2.0, -23.0));
+    }
+}
+
+TEST_CASE ("IrLibrary: loads bundled IRs from the bundle and renders a missing or corrupt one in memory")
+{
+    juce::ScopedJuceInitialiser_GUI gui;
+    juce::TemporaryFile copy;
+    const auto folder = copy.getFile();
+    REQUIRE (renderedIrFolder().copyDirectoryTo (folder));
+    ptfx::IrLibrary::setFolderForTests (folder);
+    struct Reset { ~Reset() { ptfx::IrLibrary::setFolderForTests ({}); } } reset;
+    using Src = ptfx::IrLibrary::Source;
+
+    auto fresh = [] (int i) { std::vector<float> l, r; ptfx::renderBundledIr (i, 48000.0, l, r); return ptfx::irtools::Channels { l, r }; };
+    auto same = [] (const ptfx::irtools::Channels& a, const ptfx::irtools::Channels& b)
+    {
+        if (a.size() != b.size() || a.empty() || a[0].size() != b[0].size()) return false;
+        for (size_t c = 0; c < a.size(); ++c)
+            for (size_t k = 0; k < a[c].size(); ++k) if (std::fabs (a[c][k] - b[c][k]) > 1.5f * std::pow (2.0f, -23.0f)) return false;
+        return true;
+    };
+    {   // index 3 comes from its file
+        const auto r = ptfx::IrLibrary::load (3);
+        REQUIRE (r.source == Src::file);
+        REQUIRE (r.message.isEmpty());
+        REQUIRE (ptfx::IrLibrary::lastSource() == Src::file);
+        REQUIRE (same (r.ir, fresh (3)));
+    }
+    {   // delete file 3: rendered in memory, same sound, the message says so
+        REQUIRE (folder.getChildFile (ptfx::bundledIrDef (3).file).deleteFile());
+        const auto r = ptfx::IrLibrary::load (3);
+        REQUIRE (r.source == Src::rendered);
+        REQUIRE (r.message == "IR rendered (bundle file missing)");
+        REQUIRE (ptfx::IrLibrary::lastSource() == Src::rendered);
+        REQUIRE (ptfx::IrLibrary::lastMessage() == "IR rendered (bundle file missing)");
+        REQUIRE (same (r.ir, fresh (3)));
+    }
+    {   // a truncated file 5: the same fallback
+        const auto f = folder.getChildFile (ptfx::bundledIrDef (5).file);
+        juce::MemoryBlock all;
+        REQUIRE (f.loadFileAsData (all));
+        REQUIRE (f.replaceWithData (all.getData(), all.getSize() / 3));
+        const auto r = ptfx::IrLibrary::load (5);
+        REQUIRE (r.source == Src::rendered);
+        REQUIRE (r.message == "IR rendered (bundle file missing)");
+        REQUIRE (same (r.ir, fresh (5)));
+        // and a file that is not audio at all
+        REQUIRE (f.replaceWithText ("not a flac file"));
+        REQUIRE (ptfx::IrLibrary::load (5).source == Src::rendered);
+    }
+    {   // a folder that does not exist: everything is rendered
+        ptfx::IrLibrary::setFolderForTests (folder.getChildFile ("nope"));
+        REQUIRE (ptfx::IrLibrary::load (0).source == Src::rendered);
+        ptfx::IrLibrary::setFolderForTests (folder);
+    }
+    {   // loading runs on the loader thread only: the audio thread never calls IrLibrary
+        ptfx::IrLoader ld;
+        ptfx::IrLoader::Request rq; rq.bundledIndex = 4; rq.sr = 48000.0; rq.B = 1024;
+        ld.request (rq);
+        ptfx::IrLoader::Result res;
+        for (int i = 0; i < 4000 && ! ld.takeResult (res); ++i) juce::Thread::sleep (5);
+        REQUIRE (res.kernel != nullptr);
+        REQUIRE (res.librarySource == Src::file);
+        REQUIRE (ptfx::IrLibrary::lastLoadThread() == ld.loaderThreadId());
+        REQUIRE (ptfx::IrLibrary::lastLoadThread() != juce::Thread::getCurrentThreadId());
+    }
 }

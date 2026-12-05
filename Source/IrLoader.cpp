@@ -1,30 +1,19 @@
 #include "IrLoader.h"
+#include "DSP/BundledIrs.h"
 
 namespace ptfx
 {
 namespace
 {
-const char* const kNames[IrLoader::kBundledCount] = { "Steel Plate", "Gold Foil Plate", "Studio Plate A", "Studio Plate B", "Studio Plate C", "Room", "Hall", "Cathedral" };
 
-/** Placeholder bundled IR (Task 20 replaces it with the files rendered by our own Plate and FdnRoom engines): decaying noise, RT60 rising with the index. */
-irtools::Channels testBundledIr (int index, double sr)
+/** A bundled IR from IrLibrary (the file in the bundle, or the same IR rendered in memory), resampled from 48 kHz to the session rate. */
+irtools::Channels bundledIr (int index, double sr, IrLoader::Result& res)
 {
-    constexpr double fileRate = 48000.0;
-    const double rt = 0.6 + 0.4 * (double) index;
-    const int n = (int) ((1.25 * rt + 0.2) * fileRate);
-    irtools::Channels ir (2, std::vector<float> ((size_t) n));
-    for (int c = 0; c < 2; ++c)
-    {
-        std::uint32_t s = 12345u + (std::uint32_t) (index * 2 + c) * 7919u;
-        for (int i = 0; i < n; ++i)
-        {
-            s = s * 1664525u + 1013904223u;
-            const double u = (double) (s >> 8) / 8388608.0 - 1.0;
-            ir[(size_t) c][(size_t) i] = (float) (u * std::exp (-6.907755 * (double) i / (rt * fileRate)));
-        }
-    }
-    for (auto& c : ir) c = irtools::resampleSinc (c, fileRate, sr);
-    return ir;
+    auto lib = IrLibrary::load (index);
+    res.librarySource = lib.source;
+    res.libraryMessage = lib.message;
+    for (auto& c : lib.ir) c = irtools::resampleSinc (c, kBundledIrRate, sr);
+    return std::move (lib.ir);
 }
 
 /** Cuts every channel to `maxLen` samples with a 10 ms raised-cosine fade. Returns true if it cut. */
@@ -73,7 +62,7 @@ Raw readFile (const juce::File& f, double sr)
 }
 }
 
-const char* IrLoader::bundledName (int index) { return kNames[juce::jlimit (0, kBundledCount - 1, index)]; }
+const char* IrLoader::bundledName (int index) { return bundledIrDef (juce::jlimit (0, kBundledCount - 1, index)).name; }
 
 IrLoader::Result IrLoader::load (const Request& rq)
 {
@@ -92,10 +81,10 @@ IrLoader::Result IrLoader::load (const Request& rq)
             res.missing = raw.missing;
             res.fallback = true;
             note = raw.error + " (using " + bundledName (0) + ")";
-            ir = testBundledIr (0, rq.sr);
+            ir = bundledIr (0, rq.sr, res);
         }
     }
-    else ir = testBundledIr (rq.bundledIndex, rq.sr);
+    else ir = bundledIr (rq.bundledIndex, rq.sr, res);
 
     const auto cap = [&]
     {

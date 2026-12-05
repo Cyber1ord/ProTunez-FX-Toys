@@ -1,6 +1,8 @@
 // Tests for the creative effects (v0.6 Tasks 11-18): Echo engines first. No JUCE needed.
+#include "../Source/DSP/BundledIrs.h"
 #include "../Source/DSP/Convolver.h"
 #include "../Source/DSP/Echo.h"
+#include "../Source/DSP/FdnRoom.h"
 #include "../Source/DSP/Fft.h"
 #include "../Source/DSP/Freeze.h"
 #include "../Source/DSP/Grains.h"
@@ -1920,4 +1922,96 @@ TEST_CASE ("IrTools: equal-energy normalisation and shape order")
     irtools::shapeIr (y, sr, sh);
     REQUIRE (y[0].size() == x[0].size() - 4800);
     REQUIRE (std::fabs (y[0].back()) > std::fabs (y[0].front()));
+}
+
+// ---------------------------------------------------------------- Task 20: bundled IRs
+namespace
+{
+bool finiteVec (const std::vector<float>& v) { for (float x : v) if (! std::isfinite (x)) return false; return true; }
+}
+TEST_CASE ("FdnRoom: Room, Hall and Cathedral decay as named, are deterministic and fall to exact silence")
+{
+    const double sr = 48000.0;
+    for (int i = 5; i < 8; ++i)
+    {
+        const auto& d = bundledIrDef (i);
+        const size_t n = (size_t) std::llround (bundledIrSeconds (i) * sr);
+        std::vector<float> l, r, l2, r2;
+        FdnRoom::render (d.fdn, sr, n, l, r);
+        FdnRoom::render (d.fdn, sr, n, l2, r2);
+        INFO (d.name);
+        REQUIRE (l.size() == n);
+        REQUIRE (r.size() == n);
+        REQUIRE (l == l2);                       // deterministic, sample by sample
+        REQUIRE (r == r2);
+        REQUIRE (finiteVec (l));
+        REQUIRE (finiteVec (r));
+        const double rt = irtools::schroederRt60 ({ l, r }, sr);
+        std::printf ("%s: RT60 %.3f s (named %.2f)\n", d.name, rt, d.rt60);
+        REQUIRE (std::abs (rt - d.rt60) < 0.15 * d.rt60);
+        float pk = 0.0f;
+        for (size_t k = 0; k < n; ++k) pk = std::max ({ pk, std::fabs (l[k]), std::fabs (r[k]) });
+        REQUIRE (pk > 0.0f);
+        for (size_t k = n - 48; k < n; ++k) REQUIRE (std::fabs (l[k]) / pk < 1.0e-6f);   // silent after the fade
+        REQUIRE (l.back() == 0.0f);
+        REQUIRE (r.back() == 0.0f);
+        // the late tail (after 100 ms) has no flutter: no repeat of itself at lags 5..200 ms
+        const size_t from = (size_t) (0.1 * sr), to = std::min (n, from + (size_t) sr);
+        const float ac = std::max (autocorrMax (l, from, to, (int) (0.005 * sr), (int) (0.2 * sr)), autocorrMax (r, from, to, (int) (0.005 * sr), (int) (0.2 * sr)));
+        std::printf ("%s: late tail autocorrMax %.3f\n", d.name, ac);
+        REQUIRE (ac < 0.15f);
+        // the two ears are not the same signal
+        double diff = 0.0, tot = 0.0;
+        for (size_t k = 0; k < n; ++k) { diff += (double) (l[k] - r[k]) * (l[k] - r[k]); tot += (double) l[k] * l[k]; }
+        REQUIRE (diff > 0.3 * tot);
+    }
+}
+
+TEST_CASE ("Bundled IRs: all 8 renders decay as named and are loudness-matched after loading")
+{
+    const double sr = 48000.0;
+    const double peak = std::pow (10.0, kBundledIrPeakDb / 20.0);
+    std::vector<double> energies;
+    for (int i = 0; i < kBundledIrCount; ++i)
+    {
+        const auto& d = bundledIrDef (i);
+        std::vector<float> l, r, l2, r2;
+        renderBundledIr (i, sr, l, r);
+        renderBundledIr (i, sr, l2, r2);
+        INFO (d.name);
+        REQUIRE (l.size() == (size_t) std::llround (bundledIrSeconds (i) * sr));
+        REQUIRE (l.size() == r.size());
+        REQUIRE (l == l2);
+        REQUIRE (r == r2);
+        REQUIRE (finiteVec (l));
+        float pk = 0.0f;
+        for (size_t k = 0; k < l.size(); ++k) pk = std::max ({ pk, std::fabs (l[k]), std::fabs (r[k]) });
+        REQUIRE ((double) pk == Approx (peak).epsilon (1.0e-4));
+        REQUIRE (l.back() == 0.0f);
+        const double rt = irtools::schroederRt60 ({ l, r }, sr);
+        std::printf ("bundled %d %-16s RT60 %.3f s (named %.2f, %+.1f %%)\n", i, d.name, rt, d.rt60, 100.0 * (rt / d.rt60 - 1.0));
+        REQUIRE (std::abs (rt - d.rt60) < 0.15 * d.rt60);
+        irtools::Channels ir { l, r };
+        irtools::normaliseEnergy (ir);
+        double e = 0.0;
+        for (auto& c : ir) for (float v : c) e += (double) v * v;
+        energies.push_back (e / 2.0);
+        if (d.plate)
+        {   // the five plates are our own Plate engine: same output as a direct render (up to a constant gain, before the end fade)
+            Plate::Params p;
+            p.model = d.plateModel; p.preamp = Plate::clean; p.decaySec = d.plateDecaySec; p.preDelayMs = 0.0f; p.modDepth = 0.0f;
+            p.lowHz = 20.0f; p.highHz = 20000.0f; p.width = 1.0f; p.balance = 0.0f; p.mix = 1.0f; p.inDb = 0.0f; p.outDb = 0.0f; p.duck = 0.0f;
+            p.freeze = false; p.eq1G = 0.0f; p.eq2G = 0.0f;
+            Plate pl; pl.setParams (p); pl.prepare (sr, 512);
+            std::vector<float> a (l.size(), 0.0f), b (l.size(), 0.0f);
+            a[0] = b[0] = 1.0f;
+            for (size_t k = 0; k < a.size(); k += 512) pl.process (a.data() + k, b.data() + k, (int) std::min<size_t> (512, a.size() - k));
+            size_t big = 0;
+            for (size_t k = 0; k < l.size() / 2; ++k) if (std::fabs (a[k]) > std::fabs (a[big])) big = k;
+            const double g = (double) l[big] / (double) a[big];
+            for (size_t k = 0; k < l.size() * 8 / 10; k += 7) REQUIRE ((double) l[k] == Approx (g * (double) a[k]).margin (1.0e-6 * peak));
+        }
+    }
+    const double lo = *std::min_element (energies.begin(), energies.end()), hi = *std::max_element (energies.begin(), energies.end());
+    REQUIRE (10.0 * std::log10 (hi / lo) < 1.0);
 }

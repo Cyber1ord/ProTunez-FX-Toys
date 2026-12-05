@@ -1,10 +1,11 @@
 // ProTunez FX Toys — IR loading for Space (v0.6 Task 19, Ruling 17). JUCE side: file reading, a loader thread and the hand-over of kernels.
 // Reads WAV / AIFF / FLAC (1, 2 or 4 channels), resamples to the session rate, shapes (Start, Size, Decay, Damp, Reverse), normalises to equal energy
 // and builds the partitioned kernel on the loader thread. The audio thread only ever sees the finished kernel (Space::setKernel).
-// A missing or unreadable user file plays the first bundled IR and says so. (Until Task 20 the bundled IRs are a built-in test IR.)
+// A missing or unreadable user file plays the first bundled IR and says so. The bundled IRs come from IrLibrary (Task 20): the files in the bundle, or the same IR rendered in memory.
 #pragma once
 #include "DSP/IrTools.h"
 #include "DSP/Space.h"
+#include "IrLibrary.h"
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <juce_core/juce_core.h>
 #include <memory>
@@ -40,6 +41,8 @@ public:
         bool missing = false;             // the user file does not exist
         bool fallback = false;            // the first bundled IR was used instead
         bool cut = false;                 // the IR was longer than the limit
+        IrLibrary::Source librarySource = IrLibrary::Source::none; // where a bundled IR came from (none for a user file)
+        juce::String libraryMessage;      // IrLibrary's message for a bundled IR ("" = read from the bundle file)
         double rt60 = 0.0;                // of the shaped IR (before Reverse), 0 = not measurable
         int channels = 0, length = 0;
     };
@@ -55,6 +58,8 @@ public:
     /** Message thread: a finished result, if there is one. */
     bool takeResult (Result&);
     bool busy() const { return working.load(); }
+    /** The loader thread's id (the only thread that touches IrLibrary and the file system). */
+    juce::Thread::ThreadID loaderThreadId() const { return getThreadId(); }
     /** Message thread: gives a finished kernel to Space and frees every kernel the audio thread has let go of. The loader owns the kernels until then.
         Returns true when a new result arrived (its details are in `last()`). */
     bool pump (Space& space);
