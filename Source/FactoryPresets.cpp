@@ -138,6 +138,21 @@ const std::vector<FactoryPreset> crystal = {
     { "Creative", "Pluck Rain", { { "crystal_pitch", 2400 }, { "crystal_splice", 40 }, { "crystal_dir", 2 }, { "crystal_density", 8 }, { "crystal_spray", 400 }, { "crystal_window", 2 }, { "crystal_recycle", 20 }, { "crystal_mix", 50 }, { "crystal_spread", 100 } } },
 };
 
+// space_ir: 0 Steel Plate, 1 Gold Foil Plate, 2 Studio Plate A, 3 Studio Plate B, 4 Studio Plate C, 5 Room, 6 Hall, 7 Cathedral. All bundled IRs (space_source 0, the default):
+// the factory presets never need a file on the user's disk. Loading one clears a user IR path.
+const std::vector<FactoryPreset> space = {
+    { "Church Vocal", "Steel Plate Vocal", { { "space_ir", 0 }, { "space_pre", 30 }, { "space_decay", 90 }, { "space_low", 150 }, { "space_mix", 22 } } },
+    { "Church Vocal", "Sunday Hall", { { "space_ir", 6 }, { "space_pre", 40 }, { "space_decay", 80 }, { "space_low", 180 }, { "space_mix", 24 }, { "space_duck", 25 } } },
+    { "Podcast Voice", "Small Room Voice", { { "space_ir", 5 }, { "space_size", 80 }, { "space_decay", 70 }, { "space_low", 200 }, { "space_mix", 12 } } },
+    { "Podcast Voice", "Booth Air", { { "space_ir", 1 }, { "space_decay", 50 }, { "space_damp_hi", 70 }, { "space_low", 250 }, { "space_mix", 8 } } },
+    { "Choir", "Hall Choir", { { "space_ir", 6 }, { "space_pre", 50 }, { "space_width", 130 }, { "space_low", 150 }, { "space_mix", 30 } } },
+    { "Choir", "Cathedral Pad", { { "space_ir", 7 }, { "space_pre", 60 }, { "space_damp_hi", 70 }, { "space_low", 120 }, { "space_width", 140 }, { "space_mix", 35 } } },
+    { "Music", "Gold Foil Snare", { { "space_ir", 1 }, { "space_pre", 8 }, { "space_decay", 70 }, { "space_low", 200 }, { "space_mix", 25 } } },
+    { "Music", "Studio Plate Keys", { { "space_ir", 3 }, { "space_pre", 15 }, { "space_damp_hi", 80 }, { "space_low", 180 }, { "space_mix", 20 } } },
+    { "Creative", "Reverse Plate Swell", { { "space_ir", 0 }, { "space_reverse", 1 }, { "space_decay", 80 }, { "space_start", 0 }, { "space_mix", 45 } } },
+    { "Creative", "Endless Cathedral", { { "space_ir", 7 }, { "space_size", 150 }, { "space_decay", 200 }, { "space_damp_hi", 50 }, { "space_duck", 60 }, { "space_mix", 50 } } },
+};
+
 const std::vector<FactoryPreset> none;
 } // namespace
 
@@ -152,7 +167,8 @@ const std::vector<FactoryPreset>& factoryPresets (EffectId e)
         case EffectId::tune:  return tune;
         case EffectId::freeze: return freeze;
         case EffectId::crystal: return crystal;
-        case EffectId::wider: case EffectId::filter: case EffectId::space:
+        case EffectId::space: return space;
+        case EffectId::wider: case EffectId::filter:
         default:              return none;
     }
 }

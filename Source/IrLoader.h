@@ -58,11 +58,16 @@ public:
     /** Message thread: a finished result, if there is one. */
     bool takeResult (Result&);
     bool busy() const { return working.load(); }
+    /** True while a finished result waits for takeResult()/pump(). */
+    bool hasResult() const { const juce::ScopedLock sl (lock); return ready != nullptr; }
     /** The loader thread's id (the only thread that touches IrLibrary and the file system). */
     juce::Thread::ThreadID loaderThreadId() const { return getThreadId(); }
     /** Message thread: gives a finished kernel to Space and frees every kernel the audio thread has let go of. The loader owns the kernels until then.
         Returns true when a new result arrived (its details are in `last()`). */
     bool pump (Space& space);
+    /** Message thread, audio STOPPED (prepareToPlay): drops the waiting request and result, waits for a build that is running, takes every kernel back
+        from `space` (waiting or retired) and frees all of them. Afterwards the engine must be prepared again (Space::prepare clears its convolvers). */
+    void releaseAll (Space& space);
     /** The details of the result pump() handed over last (the kernel in it is gone). */
     const Result& last() const { return lastResult; }
     /** Kernels still owned by the loader (in use or waiting). The caller must have stopped the audio thread before the loader is destroyed. */
@@ -71,7 +76,7 @@ public:
 private:
     void run() override;
 
-    juce::CriticalSection lock;
+    mutable juce::CriticalSection lock;
     std::optional<Request> pending;
     std::unique_ptr<Result> ready;
     std::atomic<bool> working { false };

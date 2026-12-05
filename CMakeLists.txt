@@ -64,6 +64,7 @@ if(PTFX_BUILD_PLUGIN)
         Source/UI/TuneGraphView.cpp
         Source/UI/FreezeView.cpp
         Source/UI/CrystalView.cpp
+        Source/UI/SpaceView.cpp
         Source/PluginEditor.cpp)
 
     target_compile_definitions(ProTunezFXToys PUBLIC

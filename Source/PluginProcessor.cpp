@@ -15,6 +15,8 @@ ProTunezFXToysProcessor::ProTunezFXToysProcessor()
     running.store ((int) getActiveEffect());
     pending = running.load();
     setLatencySamples (lat);
+    spaceTimer.fn = [this] { pumpSpace(); };
+    if (juce::MessageManager::getInstanceWithoutCreating() != nullptr) spaceTimer.startTimerHz (20);
 }
 
 bool ProTunezFXToysProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
@@ -41,7 +43,8 @@ Effect* ProTunezFXToysProcessor::engine (EffectId e)
         case EffectId::tune:  return &tune;
         case EffectId::freeze: return &freeze;
         case EffectId::crystal: return &crystal;
-        case EffectId::wider: case EffectId::filter: case EffectId::space:
+        case EffectId::space: return &space;
+        case EffectId::wider: case EffectId::filter:
         default:              return nullptr; // not built yet: passes audio through
     }
 }
@@ -97,7 +100,8 @@ void ProTunezFXToysProcessor::pushParams (EffectId e)
             crystal.setParams (cp);
             break;
         }
-        case EffectId::wider: case EffectId::filter: case EffectId::space:
+        case EffectId::space: space.setParams (params::readSpace (apvts)); break;
+        case EffectId::wider: case EffectId::filter:
         default: break;
     }
 }
@@ -106,6 +110,10 @@ void ProTunezFXToysProcessor::prepareToPlay (double sampleRate, int samplesPerBl
 {
     sr = sampleRate;
     lat = latencyFor (sampleRate); // before anything is allocated
+    // Audio is stopped here: every IR kernel built for the old rate goes (Space::prepare clears the convolvers), and a new one is requested at the next pump.
+    spaceLoader.releaseAll (space);
+    spaceInfo = {};
+    spaceHaveSubmitted = false;
     for (int i = 0; i < kNumEffects; ++i)
         if (auto* e = engine ((EffectId) i))
         {
@@ -459,6 +467,101 @@ void ProTunezFXToysProcessor::setStateInformation (const void* data, int sizeInB
             loadGraphFromState();
         }
     }
+}
+
+// ---- Space (Task 21)
+namespace
+{
+bool sameRequest (const IrLoader::Request& a, const IrLoader::Request& b)
+{
+    return a.user == b.user && a.bundledIndex == b.bundledIndex && a.path == b.path && a.sr == b.sr && a.B == b.B
+        && a.shape.startMs == b.shape.startMs && a.shape.reverse == b.shape.reverse && a.shape.size == b.shape.size && a.shape.decay == b.shape.decay
+        && a.shape.dampLo == b.shape.dampLo && a.shape.dampHi == b.shape.dampHi;
+}
+}
+
+bool ProTunezFXToysProcessor::wantSpaceRequest (IrLoader::Request& rq, bool& noFile) const
+{
+    // Kernels are only built while Space is the effect on the menu or the one still sounding: a plug-in that never uses Space never loads an IR.
+    if (getActiveEffect() != EffectId::space && getRunningEffect() != EffectId::space) return false;
+    rq.sr = sr;
+    rq.B = Space::partitionFor (sr);
+    rq.shape = params::readSpaceShape (apvts);
+    rq.bundledIndex = params::readSpaceBundledIndex (apvts);
+    rq.path = getSpaceIrPath();
+    noFile = params::readSpaceUser (apvts) && rq.path.isEmpty(); // "User file" with no file chosen yet plays the chosen bundled IR and says so
+    rq.user = params::readSpaceUser (apvts) && rq.path.isNotEmpty();
+    return true;
+}
+
+void ProTunezFXToysProcessor::fillSpaceInfo()
+{
+    const auto& r = spaceLoader.last();
+    SpaceInfo in;
+    in.rt60 = r.rt60;
+    in.channels = r.channels;
+    in.length = r.length;
+    in.lengthSec = r.length / std::max (1.0, sr);
+    in.message = r.message;
+    in.fileName = r.fileName;
+    in.user = spaceSubmitted.user;
+    in.missing = r.missing;
+    in.fallback = r.fallback;
+    in.cut = r.cut;
+    in.bundledIndex = spaceSubmitted.bundledIndex;
+    in.source = r.librarySource;
+    in.shape = spaceSubmitted.shape;
+    in.serial = spaceSerial;
+    if (in.message.isEmpty() && ! r.libraryMessage.isEmpty()) in.message = r.libraryMessage;
+    if (spaceNoFile) in.message = (in.message.isEmpty() ? juce::String() : in.message + "; ") + "No IR file chosen (using " + IrLoader::bundledName (in.bundledIndex) + ")";
+    // the shaped IR as a log-energy envelope for the screen
+    in.envDb.assign ((size_t) kEnvPoints, -90.0f);
+    if (! r.ir.empty() && r.length > 0)
+    {
+        std::vector<double> e ((size_t) kEnvPoints, 0.0);
+        double top = 0.0;
+        for (int b = 0; b < kEnvPoints; ++b)
+        {
+            const size_t a0 = (size_t) ((std::int64_t) r.length * b / kEnvPoints), a1 = std::max (a0 + 1, (size_t) ((std::int64_t) r.length * (b + 1) / kEnvPoints));
+            double sum = 0.0;
+            for (const auto& c : r.ir)
+                for (size_t i = a0; i < a1 && i < c.size(); ++i) sum += (double) c[i] * c[i];
+            e[(size_t) b] = sum / (double) (a1 - a0);
+            top = std::max (top, e[(size_t) b]);
+        }
+        if (top > 0.0)
+            for (int b = 0; b < kEnvPoints; ++b) in.envDb[(size_t) b] = (float) std::max (-90.0, 10.0 * std::log10 (std::max (1.0e-12, e[(size_t) b] / top)));
+    }
+    spaceInfo = std::move (in);
+}
+
+void ProTunezFXToysProcessor::pumpSpace() { pumpSpace (juce::Time::getMillisecondCounterHiRes()); }
+
+void ProTunezFXToysProcessor::pumpSpace (double nowMs)
+{
+    if (spaceLoader.pump (space)) fillSpaceInfo(); // first: a finished kernel goes to the engine and retired ones are freed
+    IrLoader::Request rq;
+    bool noFile = false;
+    if (! wantSpaceRequest (rq, noFile)) return;
+    if (spaceHaveSubmitted && sameRequest (rq, spaceSubmitted) && noFile == spaceNoFile) return;
+    // Throttle (Ruling): the engine needs 0.4-0.55 s to swap a kernel in, so a new rebuild may start 500 ms after the last one at the earliest, and only
+    // when the loader is idle. The request is made from the knobs NOW, so the latest values win and the last turn is always built.
+    if (nowMs - spaceLastSubmitMs < kMinRebuildMs || spaceLoader.busy() || spaceLoader.hasResult()) return;
+    spaceLoader.request (rq);
+    spaceSubmitted = rq;
+    spaceNoFile = noFile;
+    spaceHaveSubmitted = true;
+    spaceLastSubmitMs = nowMs;
+    ++spaceRebuilds;
+    ++spaceSerial;
+}
+
+bool ProTunezFXToysProcessor::isSpaceSettled() const
+{
+    IrLoader::Request rq;
+    bool noFile = false;
+    if (! wantSpaceRequest (rq, noFile)) return true; // Space is not in use: nothing to build
+    return spaceHaveSubmitted && sameRequest (rq, spaceSubmitted) && noFile == spaceNoFile && ! spaceLoader.busy() && ! spaceLoader.hasResult() && ! space.busy();
 }
 
 juce::AudioProcessorEditor* ProTunezFXToysProcessor::createEditor() { return new ProTunezFXToysEditor (*this); }

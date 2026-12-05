@@ -7,6 +7,7 @@
 #include "HeatParams.h"
 #include "MorphParams.h"
 #include "PlateParams.h"
+#include "SpaceParams.h"
 #include "TuneParams.h"
 
 namespace ptfx::params
@@ -26,6 +27,7 @@ inline Layout createLayout()
     addEchoEngineParams (L); // the v0.6 echo_x_ IDs: after Tune, so no host index moves
     addFreezeParams (L); // after the echo_x_ IDs: appended, no host index moves
     addCrystalParams (L); // after the freeze_ IDs: appended, no host index moves
+    addSpaceParams (L); // after the crystal_ IDs: appended, no host index moves
     return L;
 }
 } // namespace ptfx::params

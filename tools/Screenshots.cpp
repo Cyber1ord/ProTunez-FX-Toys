@@ -13,6 +13,21 @@ int main (int argc, char** argv)
     {
         auto* p = proc.apvts.getParameter ("effect");
         p->setValueNotifyingHost (p->convertTo0to1 ((float) i));
+        if (i == (int) ptfx::EffectId::space)
+        {
+            // Space shows the IR that is playing: let the loader build it and the engine take it (a fake message-thread clock, a little audio)
+            juce::AudioBuffer<float> blk (2, 512);
+            juce::MidiBuffer none;
+            double now = 1000.0;
+            for (int it = 0; it < 4000 && ! proc.isSpaceSettled(); ++it)
+            {
+                blk.clear();
+                proc.processBlock (blk, none);
+                now += 25.0;
+                proc.pumpSpace (now);
+                juce::Thread::sleep (2);
+            }
+        }
         for (int tweak = 0; tweak < 2; ++tweak)
         {
             std::unique_ptr<juce::AudioProcessorEditor> ed (proc.createEditor());

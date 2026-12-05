@@ -168,6 +168,24 @@ bool IrLoader::takeResult (Result& out)
     return true;
 }
 
+void IrLoader::releaseAll (Space& space)
+{
+    {
+        const juce::ScopedLock sl (lock);
+        pending.reset();
+    }
+    for (int i = 0; i < 10000 && working.load(); ++i) juce::Thread::sleep (1); // a build that has started finishes (a few hundred ms at most)
+    {
+        const juce::ScopedLock sl (lock);
+        ready.reset();
+        pending.reset();
+    }
+    space.setKernel (nullptr);                      // a kernel the audio thread has not taken yet
+    while (space.takeRetired() != nullptr) {}       // retired pointers must not outlive the kernels they name
+    owned.clear();
+    lastResult = {};
+}
+
 bool IrLoader::pump (Space& space)
 {
     bool got = false;

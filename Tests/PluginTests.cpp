@@ -53,7 +53,7 @@ struct Fixture
 TEST_CASE ("Presets: each built effect has the five factory folders with at least two presets each")
 {
     Fixture f;
-    for (auto e : { EffectId::heat, EffectId::echo, EffectId::plate, EffectId::morph, EffectId::tune, EffectId::freeze, EffectId::crystal })
+    for (auto e : { EffectId::heat, EffectId::echo, EffectId::plate, EffectId::morph, EffectId::tune, EffectId::freeze, EffectId::crystal, EffectId::space })
     {
         auto cats = f.pm.categories (e);
         for (auto* c : { "Church Vocal", "Podcast Voice", "Choir", "Music", "Creative" })
@@ -130,6 +130,7 @@ struct Proc
 {
     juce::ScopedJuceInitialiser_GUI gui;
     ProTunezFXToysProcessor p;
+    double spaceNow = 1000.0; // the fake message-thread clock of the Space tests (ms)
     explicit Proc (double sr = 48000.0) { p.setPlayConfigDetails (2, 2, sr, 512); p.prepareToPlay (sr, 512); }
     void set (const char* id, float v) { auto* q = p.apvts.getParameter (id); q->setValueNotifyingHost (q->convertTo0to1 (v)); }
     float get (const char* id) { auto* q = p.apvts.getParameter (id); return q->convertFrom0to1 (q->getValue()); }
@@ -589,7 +590,8 @@ TEST_CASE ("Parameters: every v0.5 ID keeps its range, default and choice list")
     // Task 12 appends the 7 echo_x_ IDs after the tune_ ones (a separate function in the Layout, so no host index moves).
     // Task 15 appends the 17 freeze_ IDs after the echo_x_ ones (addFreezeParams runs after addEchoEngineParams, not right after addTuneParams: see the ledger).
     // Task 17 appends the 28 crystal_ IDs after the freeze_ ones.
-    REQUIRE (pr.p.getParameters().size() == checked + 47 + 7 + 17 + 28);
+    // Task 21 appends the 17 space_ IDs after the crystal_ ones (addSpaceParams runs after addCrystalParams).
+    REQUIRE (pr.p.getParameters().size() == checked + 47 + 7 + 17 + 28 + 17);
     int pos = 0;
     for (auto& g : golden::kParams)
         REQUIRE (juce::String (g.id) == dynamic_cast<juce::RangedAudioParameter*> (pr.p.getParameters()[pos++])->getParameterID());
@@ -601,6 +603,8 @@ TEST_CASE ("Parameters: every v0.5 ID keeps its range, default and choice list")
         REQUIRE (dynamic_cast<juce::RangedAudioParameter*> (pr.p.getParameters()[i])->getParameterID().startsWith ("freeze_"));
     for (int i = checked + 47 + 7 + 17; i < checked + 47 + 7 + 17 + 28; ++i)
         REQUIRE (dynamic_cast<juce::RangedAudioParameter*> (pr.p.getParameters()[i])->getParameterID().startsWith ("crystal_"));
+    for (int i = checked + 47 + 7 + 17 + 28; i < checked + 47 + 7 + 17 + 28 + 17; ++i)
+        REQUIRE (dynamic_cast<juce::RangedAudioParameter*> (pr.p.getParameters()[i])->getParameterID().startsWith ("space_"));
 }
 
 #if JUCE_LINUX
@@ -758,7 +762,7 @@ TEST_CASE ("Effect menu: Wider and Filter stay coming soon and keep their names"
     REQUIRE (isBuilt (EffectId::tune));     // built in v0.6 Task 7
     REQUIRE (isBuilt (EffectId::freeze));   // built in v0.6 Task 15
     REQUIRE (isBuilt (EffectId::crystal));  // built in v0.6 Task 17
-    REQUIRE (! isBuilt (EffectId::space));
+    REQUIRE (isBuilt (EffectId::space));    // built in v0.6 Task 21
     REQUIRE (juce::String (effectName (EffectId::wider)) == "Wider");
     REQUIRE (juce::String (effectName (EffectId::filter)) == "Filter");
 
@@ -772,7 +776,7 @@ TEST_CASE ("Effect menu: Wider and Filter stay coming soon and keep their names"
     for (int id = 1; id <= 10; ++id)
     {
         INFO ("menu item " << id);
-        const bool soon = id == 5 || id == 6 || id == 8; // Wider, Filter, Space (item 7 = Crystal Echo, 9 = Tune and 10 = Freeze are built)
+        const bool soon = id == 5 || id == 6; // Wider, Filter (items 7 = Crystal Echo, 8 = Space, 9 = Tune and 10 = Freeze are built)
         REQUIRE (box->isItemEnabled (id) == ! soon);
     }
 }
@@ -925,13 +929,15 @@ namespace
 {
 std::atomic<bool> gCountAllocs { false };
 std::atomic<long> gAllocs { 0 };
+thread_local bool tlCountMe = false;   // with gOnlyMarked set, only threads that set this are counted (the audio thread of a test; the loader thread is not)
+std::atomic<bool> gOnlyMarked { false };
 thread_local bool tlNoCount = false; // a helper thread (the "message thread" of a test) is not the audio thread: its allocations are not counted
 } // namespace
 
 // Test-only allocation counter (Task 8 test 6 uses it for the capture path; Task 9 reuses it).
 void* operator new (std::size_t n)
 {
-    if (gCountAllocs.load (std::memory_order_relaxed) && ! tlNoCount) gAllocs.fetch_add (1, std::memory_order_relaxed);
+    if (gCountAllocs.load (std::memory_order_relaxed) && ! tlNoCount && (tlCountMe || ! gOnlyMarked.load (std::memory_order_relaxed))) gAllocs.fetch_add (1, std::memory_order_relaxed);
     if (void* p = std::malloc (n != 0 ? n : 1)) return p;
     throw std::bad_alloc();
 }
@@ -2429,4 +2435,418 @@ TEST_CASE ("IrLibrary: loads bundled IRs from the bundle and renders a missing o
         REQUIRE (ptfx::IrLibrary::lastLoadThread() == ld.loaderThreadId());
         REQUIRE (ptfx::IrLibrary::lastLoadThread() != juce::Thread::getCurrentThreadId());
     }
+}
+
+// ---------------------------------------------------------------- Task 21: Space in the plug-in
+#include "../Source/Params/SpaceParams.h"
+#include "../Source/UI/SpaceView.h"
+
+namespace
+{
+/** Message-thread loop for the Space tests: pumps with a fake clock (25 ms a turn) while 512-sample blocks of quiet noise play, until the knobs, the loader and the engine have settled. */
+bool settleSpace (Proc& pr, int maxTurns = 4000)
+{
+    juce::AudioBuffer<float> b (2, 512);
+    juce::Random rnd (5);
+    juce::MidiBuffer midi;
+    for (int it = 0; it < maxTurns; ++it)
+    {
+        for (int c = 0; c < 2; ++c)
+            for (int i = 0; i < 512; ++i) b.setSample (c, i, 0.05f * (rnd.nextFloat() * 2.0f - 1.0f));
+        pr.p.processBlock (b, midi);
+        pr.spaceNow += 25.0;
+        pr.p.pumpSpace (pr.spaceNow);
+        if (pr.p.isSpaceSettled()) return true;
+        juce::Thread::sleep (2);
+    }
+    return false;
+}
+
+juce::AudioBuffer<float> noiseBuffer (int n, float amp, int seed = 3)
+{
+    juce::AudioBuffer<float> b (2, n);
+    juce::Random rnd (seed);
+    for (int c = 0; c < 2; ++c)
+        for (int i = 0; i < n; ++i) b.setSample (c, i, amp * (rnd.nextFloat() * 2.0f - 1.0f));
+    return b;
+}
+
+float rmsRange (const juce::AudioBuffer<float>& b, int from, int to)
+{
+    double e = 0.0;
+    for (int i = from; i < to; ++i) e += (double) b.getSample (0, i) * b.getSample (0, i) + (double) b.getSample (1, i) * b.getSample (1, i);
+    return (float) std::sqrt (e / (2.0 * std::max (1, to - from)));
+}
+}
+
+TEST_CASE ("Space: parameters reach the engine")
+{
+    Proc pr;
+    REQUIRE (pr.p.apvts.getParameter ("space_mix") != nullptr);
+    const char* ids[17] = { "space_source", "space_ir", "space_pre", "space_size", "space_decay", "space_start", "space_reverse", "space_damp_lo", "space_damp_hi",
+                            "space_low", "space_high", "space_width", "space_freeze", "space_duck", "space_in", "space_out", "space_mix" };
+    for (auto* id : ids) REQUIRE (pr.p.apvts.getParameter (id) != nullptr);
+    auto range = [&] (const char* id) { return dynamic_cast<juce::RangedAudioParameter*> (pr.p.apvts.getParameter (id))->getNormalisableRange(); };
+    REQUIRE (range ("space_pre").start == Approx (0.0f)); REQUIRE (range ("space_pre").end == Approx (250.0f));
+    REQUIRE (range ("space_size").start == Approx (50.0f)); REQUIRE (range ("space_size").end == Approx (150.0f));
+    REQUIRE (range ("space_decay").start == Approx (25.0f)); REQUIRE (range ("space_decay").end == Approx (200.0f));
+    REQUIRE (range ("space_start").end == Approx (500.0f));
+    REQUIRE (range ("space_damp_lo").start == Approx (50.0f)); REQUIRE (range ("space_damp_lo").end == Approx (200.0f));
+    REQUIRE (range ("space_damp_hi").start == Approx (25.0f)); REQUIRE (range ("space_damp_hi").end == Approx (200.0f));
+    REQUIRE (range ("space_low").start == Approx (20.0f)); REQUIRE (range ("space_low").end == Approx (1000.0f));
+    REQUIRE (range ("space_high").start == Approx (1000.0f)); REQUIRE (range ("space_high").end == Approx (20000.0f));
+    REQUIRE (range ("space_width").end == Approx (200.0f));
+    auto* ir = dynamic_cast<juce::AudioParameterChoice*> (pr.p.apvts.getParameter ("space_ir"));
+    REQUIRE (ir != nullptr);
+    REQUIRE (ir->choices.joinIntoString ("|") == "Steel Plate|Gold Foil Plate|Studio Plate A|Studio Plate B|Studio Plate C|Room|Hall|Cathedral");
+    auto* src = dynamic_cast<juce::AudioParameterChoice*> (pr.p.apvts.getParameter ("space_source"));
+    REQUIRE (src != nullptr);
+    REQUIRE (src->choices.joinIntoString ("|") == "Bundled|User file");
+    {
+        const auto d = ptfx::params::readSpace (pr.p.apvts); // the defaults of the plan's table
+        REQUIRE (d.preDelayMs == Approx (0.0f).margin (0.01));
+        REQUIRE (d.width == Approx (1.0f).margin (0.002));
+        REQUIRE (d.lowCutHz == Approx (20.0f).margin (0.1));
+        REQUIRE (d.highCutHz == Approx (20000.0f).margin (1.0));
+        REQUIRE (d.duck == Approx (0.0f).margin (0.002));
+        REQUIRE (d.inDb == Approx (0.0f).margin (0.01));
+        REQUIRE (d.outDb == Approx (0.0f).margin (0.01));
+        REQUIRE (d.mix == Approx (0.35f).margin (0.002));
+        REQUIRE (! d.freeze);
+        const auto sh = ptfx::params::readSpaceShape (pr.p.apvts);
+        REQUIRE (sh.startMs == Approx (0.0).margin (0.01));
+        REQUIRE (! sh.reverse);
+        REQUIRE (sh.size == Approx (1.0).margin (0.002));
+        REQUIRE (sh.decay == Approx (1.0).margin (0.002));
+        REQUIRE (sh.dampLo == Approx (1.0).margin (0.002));
+        REQUIRE (sh.dampHi == Approx (1.0).margin (0.002));
+    }
+    pr.set ("space_pre", 80.0f); pr.set ("space_size", 120.0f); pr.set ("space_decay", 60.0f); pr.set ("space_start", 40.0f); pr.set ("space_reverse", 1.0f);
+    pr.set ("space_damp_lo", 150.0f); pr.set ("space_damp_hi", 50.0f); pr.set ("space_low", 200.0f); pr.set ("space_high", 9000.0f);
+    pr.set ("space_width", 150.0f); pr.set ("space_freeze", 1.0f); pr.set ("space_duck", 40.0f); pr.set ("space_in", -6.0f); pr.set ("space_out", 3.0f);
+    pr.set ("space_mix", 70.0f);
+    const auto t = ptfx::params::readSpace (pr.p.apvts);
+    REQUIRE (t.preDelayMs == Approx (80.0f).margin (0.5));
+    REQUIRE (t.width == Approx (1.5f).margin (0.005));
+    REQUIRE (t.lowCutHz == Approx (200.0f).margin (1.0));
+    REQUIRE (t.highCutHz == Approx (9000.0f).margin (5.0));
+    REQUIRE (t.duck == Approx (0.4f).margin (0.005));
+    REQUIRE (t.inDb == Approx (-6.0f).margin (0.1));
+    REQUIRE (t.outDb == Approx (3.0f).margin (0.1));
+    REQUIRE (t.mix == Approx (0.7f).margin (0.005));
+    REQUIRE (t.freeze);
+    const auto sh = ptfx::params::readSpaceShape (pr.p.apvts);
+    REQUIRE (sh.size == Approx (1.2).margin (0.005));
+    REQUIRE (sh.decay == Approx (0.6).margin (0.005));
+    REQUIRE (sh.startMs == Approx (40.0).margin (0.5));
+    REQUIRE (sh.reverse);
+    REQUIRE (sh.dampLo == Approx (1.5).margin (0.01));
+    REQUIRE (sh.dampHi == Approx (0.5).margin (0.01));
+    REQUIRE (ptfx::isBuilt (EffectId::space));
+}
+
+TEST_CASE ("Space: the knobs reach the running engine (wet tail, Mix 0 is dry only, Pre-Delay moves the onset)")
+{
+    Proc pr;
+    REQUIRE (pr.p.apvts.getParameter ("space_mix") != nullptr);
+    pr.set ("effect", 7.0f);
+    pr.set ("space_mix", 100.0f);
+    REQUIRE (settleSpace (pr));
+    REQUIRE (pr.p.getRunningEffect() == EffectId::space);
+    REQUIRE (pr.p.getSpaceInfo().serial > 0);
+    REQUIRE (pr.p.getSpaceInfo().rt60 > 1.0); // Steel Plate, 2.0 s by its name
+    // 0.25 s of noise, then silence: the tail rings on after the input has stopped
+    auto in = noiseBuffer (48000 * 3, 0.0f);
+    {
+        auto burst = noiseBuffer (12000, 0.3f);
+        for (int c = 0; c < 2; ++c) in.copyFrom (c, 0, burst, c, 0, 12000);
+    }
+    auto out = pr.run (in);
+    const int lat = pr.p.getLatencySamples();
+    REQUIRE (rmsRange (out, lat + 24000, lat + 36000) > 0.003f);
+    REQUIRE (allFiniteBuf (out));
+    // Mix 0: the dry sound only, delayed by the latency, no tail
+    pr.set ("space_mix", 0.0f);
+    pr.silence (48000);
+    auto dry = pr.run (in);
+    REQUIRE (rmsRange (dry, lat + 24000, lat + 36000) < 1.0e-6f);
+    REQUIRE (rmsRange (dry, lat + 1000, lat + 9000) > 0.05f);
+    // Pre-delay 100 ms moves the first wet sample by 4800 samples
+    auto onset = [&] (float preMs)
+    {
+        pr.set ("space_mix", 100.0f); pr.set ("space_pre", preMs);
+        pr.silence (48000 * 2);
+        juce::AudioBuffer<float> b (2, 24000);
+        b.clear(); b.setSample (0, 0, 1.0f); b.setSample (1, 0, 1.0f);
+        const auto o = pr.run (b);
+        for (int i = 0; i < 24000; ++i) if (std::fabs (o.getSample (0, i)) > 0.002f) return i;
+        return -1;
+    };
+    const int a = onset (0.0f), b = onset (100.0f);
+    INFO ("onsets " << a << " and " << b);
+    REQUIRE (a >= 0);
+    REQUIRE (b - a == Approx (4800.0).margin (64.0));
+}
+
+TEST_CASE ("Space: latency is 1088 at 48 kHz and lines up with the shared latency")
+{
+    for (double sr : { 44100.0, 48000.0, 96000.0 })
+    {
+        Proc pr (sr);
+        REQUIRE (pr.p.apvts.getParameter ("space_mix") != nullptr);
+        REQUIRE (pr.p.apvts.getParameter ("space_mix") != nullptr);
+        pr.set ("effect", 7.0f);
+        REQUIRE (settleSpace (pr));
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            pr.set ("space_mix", pass == 0 ? 0.0f : 35.0f); // Mix 0, then the default
+            pr.silence ((int) sr);
+            INFO ("sr " << sr << " pass " << pass);
+            REQUIRE (pr.p.getLatencySamples() == ProTunezFXToysProcessor::latencyFor (sr));
+            REQUIRE (pr.p.getSpaceEngine().latency() == Space::partitionFor (sr));
+            REQUIRE (impulseArrival (pr) == pr.p.getLatencySamples());
+        }
+    }
+}
+
+TEST_CASE ("Space: every bundled IR in the menu plays from the bundle file at 44.1, 48 and 96 kHz")
+{
+    ptfx::IrLibrary::setFolderForTests (renderedIrFolder());
+    struct Reset { ~Reset() { ptfx::IrLibrary::setFolderForTests ({}); } } reset;
+    for (double sr : { 44100.0, 48000.0, 96000.0 })
+    {
+        Proc pr (sr);
+        REQUIRE (pr.p.apvts.getParameter ("space_mix") != nullptr);
+        REQUIRE (pr.p.apvts.getParameter ("space_mix") != nullptr);
+        pr.set ("effect", 7.0f);
+        pr.set ("space_mix", 100.0f);
+        for (int i = 0; i < 8; ++i)
+        {
+            pr.set ("space_ir", (float) i);
+            INFO ("sr " << sr << " IR " << i);
+            REQUIRE (settleSpace (pr));
+            const auto& info = pr.p.getSpaceInfo();
+            REQUIRE (info.bundledIndex == i);
+            REQUIRE (info.source == ptfx::IrLibrary::Source::file);
+            REQUIRE (ptfx::IrLibrary::lastSource() == ptfx::IrLibrary::Source::file);
+            REQUIRE (info.message.isEmpty());
+            REQUIRE (info.rt60 == Approx (ptfx::bundledIrDef (i).rt60).epsilon (0.15)); // within 15 % of its name after resampling
+            auto out = pr.run (noiseBuffer (24000, 0.2f));
+            REQUIRE (allFiniteBuf (out));
+            REQUIRE (peakOf (out) > 0.01f);
+        }
+    }
+}
+
+TEST_CASE ("Space: dragging Size, Decay and Damp rebuilds at most every 500 ms, never allocates on the audio thread and ends on the final value")
+{
+    Proc pr;
+    REQUIRE (pr.p.apvts.getParameter ("space_mix") != nullptr);
+    pr.set ("effect", 7.0f);
+    pr.set ("space_mix", 100.0f);
+    REQUIRE (settleSpace (pr));
+    const int swaps0 = pr.p.getSpaceSwaps();
+    const int before = pr.p.getSpaceRebuilds();
+    auto in = noiseBuffer (960, 0.2f);
+    juce::MidiBuffer midi;
+    juce::AudioBuffer<float> sub (2, 480);
+    tlCountMe = true;
+    gOnlyMarked.store (true);
+    gAllocs.store (0); // the counter itself works on this thread (a deliberate allocation is seen) ...
+    gCountAllocs.store (true);
+    { std::vector<int> probe (1000, 1); volatile int sink = probe[500]; (void) sink; }
+    gCountAllocs.store (false);
+    REQUIRE (gAllocs.load() >= 1);
+    {   // ... and does not see the loader thread: a thread that is not marked allocates freely
+        std::thread other ([] { std::vector<int> probe (1000, 1); volatile int sink = probe[500]; (void) sink; });
+        gCountAllocs.store (true);
+        other.join();
+        gCountAllocs.store (false);
+    }
+    REQUIRE (gAllocs.load() == 1);
+    gAllocs.store (0);
+    long counted = 0;
+    // 3 s of dragging on the fake clock: a step every 20 ms, Size 50 -> 150 %, Decay 200 -> 50 %, High Damp 25 -> 100 %
+    for (int step = 0; step < 150; ++step)
+    {
+        const float t = (float) step / 149.0f;
+        pr.set ("space_size", 50.0f + 100.0f * t);
+        pr.set ("space_decay", 200.0f - 150.0f * t);
+        pr.set ("space_damp_hi", 25.0f + 75.0f * t);
+        pr.spaceNow += 20.0;
+        pr.p.pumpSpace (pr.spaceNow);
+        for (int half = 0; half < 2; ++half)
+        {
+            sub.copyFrom (0, 0, in, 0, half * 480, 480);
+            sub.copyFrom (1, 0, in, 1, half * 480, 480);
+            gCountAllocs.store (true);
+            pr.p.processBlock (sub, midi);
+            gCountAllocs.store (false);
+            ++counted;
+        }
+        juce::Thread::sleep (3); // the loader thread works in real time
+    }
+    gOnlyMarked.store (false);
+    tlCountMe = false;
+    const int rebuilds = pr.p.getSpaceRebuilds() - before;
+    INFO ("rebuilds " << rebuilds << " in 3.0 s, blocks " << counted << ", loader swaps so far " << (pr.p.getSpaceSwaps() - swaps0));
+    REQUIRE (rebuilds >= 2);                 // it does follow the knobs
+    REQUIRE (rebuilds <= 7);                 // one request every 500 ms at most (the plan allowed 10 a second)
+    REQUIRE (gAllocs.load() == 0);
+    // it ends on the final value: the last request carries the final knobs and the engine has taken that kernel
+    REQUIRE (settleSpace (pr));
+    const auto& info = pr.p.getSpaceInfo();
+    REQUIRE (info.shape.size == Approx (1.5).margin (0.005));
+    REQUIRE (info.shape.decay == Approx (0.5).margin (0.005));
+    REQUIRE (info.shape.dampHi == Approx (1.0).margin (0.005));
+    ptfx::IrLoader::Request rq;
+    rq.sr = 48000.0; rq.B = Space::partitionFor (48000.0); rq.shape = ptfx::params::readSpaceShape (pr.p.apvts);
+    REQUIRE (ptfx::IrLoader::load (rq).rt60 == Approx (info.rt60).epsilon (1.0e-6));
+    REQUIRE (pr.p.getSpaceSwaps() > swaps0);
+    REQUIRE (! pr.p.getSpaceEngine().busy());
+    REQUIRE (pr.p.getSpaceOwnedKernels() <= 2);
+}
+
+TEST_CASE ("Space: every factory preset loads from the bundled IRs and plays finite")
+{
+    Proc pr;
+    REQUIRE (pr.p.apvts.getParameter ("space_mix") != nullptr);
+    pr.set ("effect", 7.0f);
+    const auto& list = factoryPresets (EffectId::space);
+    REQUIRE (list.size() == 10);
+    int found = 0;
+    for (auto* name : { "Steel Plate Vocal", "Gold Foil Snare", "Small Room Voice", "Hall Choir", "Cathedral Pad", "Reverse Plate Swell" })
+        for (const auto& fp : list) if (juce::String (fp.name) == name) ++found;
+    REQUIRE (found == 6);
+    pr.p.setSpaceIrPath ("/tmp/leftover.wav");
+    for (const auto& fp : list)
+    {
+        pr.p.presets.load (EffectId::space, fp.category, fp.name);
+        INFO (fp.name);
+        REQUIRE (pr.get ("effect") == Approx (7.0f)); // loading never changes the menu
+        REQUIRE (pr.get ("space_source") == Approx (0.0f)); // bundled IRs only
+        REQUIRE (pr.p.getSpaceIrPath().isEmpty());
+        REQUIRE (settleSpace (pr));
+        REQUIRE (pr.p.getSpaceInfo().source != ptfx::IrLibrary::Source::none);
+        REQUIRE (pr.p.getSpaceInfo().bundledIndex == (int) std::lround (pr.get ("space_ir")));
+        auto out = pr.run (noiseBuffer (48000, 0.3f));
+        REQUIRE (allFiniteBuf (out));
+        REQUIRE (peakOf (out) < 4.0f);
+        REQUIRE (peakOf (out) > 0.01f);
+        pr.p.setSpaceIrPath ("/tmp/leftover.wav");
+    }
+}
+
+TEST_CASE ("Space: a session with a user IR restores it; a missing file says so and plays the first bundled IR")
+{
+    juce::TemporaryFile dir;
+    REQUIRE (dir.getFile().createDirectory());
+    const auto wav = dir.getFile().getChildFile ("My Hall.wav");
+    writeTestIr (wav, 44100.0, 2, 1.0);
+    juce::MemoryBlock blob;
+    {
+        Proc a;
+        REQUIRE (a.p.apvts.getParameter ("space_mix") != nullptr);
+        a.set ("effect", 7.0f);
+        a.set ("space_source", 1.0f);
+        a.p.setSpaceIrPath (wav.getFullPathName());
+        REQUIRE (settleSpace (a));
+        const auto& info = a.p.getSpaceInfo();
+        REQUIRE (info.user);
+        REQUIRE (info.fileName == "My Hall.wav");
+        REQUIRE (! info.missing);
+        REQUIRE (info.rt60 > 0.2);
+        REQUIRE (info.rt60 < 1.0);
+        a.p.getStateInformation (blob);
+    }
+    {
+        Proc b;
+        REQUIRE (b.p.apvts.getParameter ("space_mix") != nullptr);
+        b.p.setStateInformation (blob.getData(), (int) blob.getSize());
+        REQUIRE (b.get ("effect") == Approx (7.0f));
+        REQUIRE (settleSpace (b));
+        REQUIRE (b.p.getSpaceInfo().user);
+        REQUIRE (b.p.getSpaceInfo().fileName == "My Hall.wav");
+        REQUIRE (b.p.getSpaceInfo().rt60 > 0.2);
+        ui::SpaceView v (b.p);
+        v.setBounds (0, 0, 972, 518);
+        REQUIRE (v.fileText() == "My Hall.wav");
+        REQUIRE (! v.fileTextIsError());
+        // the file goes away: the next rebuild falls back to Steel Plate and the screen says so in red
+        REQUIRE (wav.deleteFile());
+        b.set ("space_size", 90.0f); // any rebuild
+        REQUIRE (settleSpace (b));
+        const auto& info = b.p.getSpaceInfo();
+        REQUIRE (info.missing);
+        REQUIRE (info.fallback);
+        REQUIRE (info.message.contains ("IR missing: My Hall.wav"));
+        REQUIRE (info.rt60 > 1.0);
+        REQUIRE (v.fileText() == "IR missing: My Hall.wav");
+        REQUIRE (v.fileTextIsError());
+        auto out = b.run (noiseBuffer (24000, 0.2f));
+        REQUIRE (allFiniteBuf (out));
+    }
+}
+
+TEST_CASE ("Space: the screen is the Space view, draws the IR and its Start marker drives space_start")
+{
+    Proc pr;
+    REQUIRE (pr.p.apvts.getParameter ("space_mix") != nullptr);
+    pr.set ("effect", 7.0f);
+    REQUIRE (settleSpace (pr));
+    auto view = ui::makeView (EffectId::space, pr.p);
+    REQUIRE (dynamic_cast<ui::SpaceView*> (view.get()) != nullptr);
+    auto* v = dynamic_cast<ui::SpaceView*> (view.get());
+    v->setBounds (0, 0, 972, 518);
+    REQUIRE (pr.p.getSpaceInfo().envDb.size() == (size_t) ProTunezFXToysProcessor::kEnvPoints);
+    const auto area = v->irArea();
+    REQUIRE (area.getWidth() > 500);
+    REQUIRE (v->startMarkerX() == Approx ((float) area.getX() + 8.0f).margin (1.0)); // the picture has an 8 px inset
+    v->setStartFromX ((float) area.getX() + 0.25f * (float) area.getWidth());
+    const float s1 = pr.get ("space_start");
+    REQUIRE (s1 > 0.0f);
+    REQUIRE (s1 <= 500.0f);
+    v->setStartFromX ((float) area.getX() + 0.5f * (float) area.getWidth());
+    REQUIRE (pr.get ("space_start") >= s1);
+    REQUIRE (v->startMarkerX() > (float) area.getX());
+    v->setStartFromX ((float) area.getX() - 50.0f); // dragged past the left edge: clamps to 0
+    REQUIRE (pr.get ("space_start") == Approx (0.0f));
+    auto img = v->createComponentSnapshot (v->getLocalBounds(), true, 1.0f); // paints without trouble
+    REQUIRE (img.isValid());
+}
+
+TEST_CASE ("Space: a sample-rate change rebuilds the kernel for the new rate and frees the old ones")
+{
+    Proc pr;
+    REQUIRE (pr.p.apvts.getParameter ("space_mix") != nullptr);
+    pr.set ("effect", 7.0f);
+    pr.set ("space_mix", 100.0f);
+    REQUIRE (settleSpace (pr));
+    const int len48 = pr.p.getSpaceInfo().length;
+    pr.p.setPlayConfigDetails (2, 2, 96000.0, 512);
+    pr.p.prepareToPlay (96000.0, 512);
+    REQUIRE (pr.p.getSpaceOwnedKernels() == 0); // the 48 kHz kernel is gone with the old rate
+    REQUIRE (settleSpace (pr));
+    REQUIRE (pr.p.getSpaceInfo().length == Approx (2.0 * len48).epsilon (0.01));
+    REQUIRE (pr.p.getSpaceOwnedKernels() == 1);
+    auto out = pr.run (noiseBuffer (48000, 0.2f));
+    REQUIRE (allFiniteBuf (out));
+    REQUIRE (peakOf (out) > 0.01f);
+    REQUIRE (pr.p.getLatencySamples() == ProTunezFXToysProcessor::latencyFor (96000.0));
+}
+
+TEST_CASE ("Space: closing the plug-in while a rebuild is under way is safe")
+{
+    for (int k = 0; k < 3; ++k)
+    {
+        Proc pr;
+        REQUIRE (pr.p.apvts.getParameter ("space_mix") != nullptr);
+        pr.set ("effect", 7.0f);
+        pr.p.pumpSpace (pr.spaceNow);
+        pr.run (noiseBuffer (4800, 0.2f));
+        pr.set ("space_decay", 150.0f - 20.0f * (float) k);
+        pr.spaceNow += 1000.0;
+        pr.p.pumpSpace (pr.spaceNow); // a request may still be running when pr goes out of scope
+    }
+    SUCCEED();
 }

@@ -7,8 +7,10 @@
 #include "DSP/Morph.h"
 #include <array>
 #include "DSP/Plate.h"
+#include "DSP/Space.h"
 #include "DSP/Tune.h"
 #include "EffectIds.h"
+#include "IrLoader.h"
 #include "PresetManager.h"
 #include "UndoHistory.h"
 #include <juce_audio_processors/juce_audio_processors.h>
@@ -123,6 +125,41 @@ public:
         return n;
     }
 
+
+    /** What the Space screen shows about the IR that is playing (message thread only). */
+    struct SpaceInfo
+    {
+        std::vector<float> envDb;     // log-energy envelope of the shaped IR, kEnvPoints values in dB re its loudest point (floor -90)
+        double rt60 = 0.0;            // seconds, 0 = not measurable
+        int channels = 0, length = 0; // of the shaped IR at the session rate
+        double lengthSec = 0.0;
+        juce::String message;         // "" = nothing to say
+        juce::String fileName;        // a user file's name ("" for a bundled IR)
+        bool user = false, missing = false, fallback = false, cut = false;
+        int bundledIndex = 0;
+        ptfx::IrLibrary::Source source = ptfx::IrLibrary::Source::none;
+        ptfx::irtools::Shape shape;   // the Size / Decay / Damp / Start / Reverse this IR was built with
+        std::uint64_t serial = 0;     // the request this came from (0 = nothing loaded yet)
+    };
+    static constexpr int kEnvPoints = 330;
+    /** Message thread, about 20 times a second (a timer does it; tests call it by hand): turns the Space knobs into a rebuild request and hands finished
+        kernels to the engine. Rebuilds are throttled (Ruling, Task 21): the latest knob values win, and no two requests start less than kMinRebuildMs apart. */
+    void pumpSpace();
+    void pumpSpace (double nowMs);
+    static constexpr double kMinRebuildMs = 500.0;
+    /** Requests sent to the loader so far, and kernels the audio thread has taken over. */
+    int getSpaceRebuilds() const { return spaceRebuilds; }
+    int getSpaceSwaps() const { return space.swapCount(); }
+    /** IR kernels the loader still owns (in use, waiting, or about to be freed). */
+    int getSpaceOwnedKernels() const { return (int) spaceLoader.ownedKernels(); }
+    const SpaceInfo& getSpaceInfo() const { return spaceInfo; }
+    /** True when the knobs match the last request, the loader is idle and the engine has no kernel waiting or fading. */
+    bool isSpaceSettled() const;
+    /** The latest message about Space's IR for the screen: "" when there is none. */
+    juce::String getSpaceMessage() const { return spaceInfo.message; }
+    /** Test hook: the Space engine's reported partition. */
+    const ptfx::Space& getSpaceEngine() const { return space; }
+
     /** Echo's custom rhythm pattern (from the Rhythm editor). Message thread only. */
     void setEchoPattern (const ptfx::RhythmPattern& p);
     ptfx::RhythmPattern getEchoPattern() const;
@@ -186,6 +223,16 @@ private:
     ptfx::Tune tune;
     ptfx::Freeze freeze;
     ptfx::CrystalEcho crystal;
+    ptfx::Space space;
+    ptfx::IrLoader spaceLoader;   // owns Space's kernels; destroyed after the audio has stopped (the host stops it before deleting the processor)
+    SpaceInfo spaceInfo;
+    ptfx::IrLoader::Request spaceSubmitted;
+    bool spaceHaveSubmitted = false, spaceNoFile = false;
+    double spaceLastSubmitMs = -1.0e12;
+    int spaceRebuilds = 0;
+    std::uint64_t spaceSerial = 0;
+    bool wantSpaceRequest (ptfx::IrLoader::Request&, bool& noFile) const;
+    void fillSpaceInfo();
     double hostBpm = 120.0;                         // audio thread: the host tempo of this block (Crystal Sync)
     std::atomic<float> hostBpmShown { 120.0f }, crystalSpliceMs { 180.0f }, crystalDelayMs { 0.0f };
     std::array<std::atomic<std::uint32_t>, kCrystalDots> crystalDots {};
@@ -222,6 +269,11 @@ private:
     ptfx::DelayLine dryDelay[2], comp[2];
     ptfx::Smoothed bypassMix;
     ptfx::UndoHistory history { *this };
+    struct SpaceTimer : juce::Timer
+    {
+        std::function<void()> fn;
+        void timerCallback() override { if (fn) fn(); }
+    } spaceTimer; // last member: stopped first when the processor is deleted
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ProTunezFXToysProcessor)
 };

@@ -112,6 +112,8 @@ public:
     }
 
     int swapCount() const { return swaps.load (std::memory_order_relaxed); }
+    /** Any thread: a kernel is waiting, warming up or cross-fading (the audio thread refreshes this at the end of every chunk). */
+    bool busy() const { return pending.load (std::memory_order_acquire) != nullptr || busyFlag.load (std::memory_order_relaxed); }
     bool fading() const { return fading_; }
     std::uint64_t opsThisBlock() const { return ops; }
     const SpectralFreeze& spectral() const { return sf; }
@@ -138,6 +140,7 @@ private:
     const IrKernel* retired[kRetired] = {};
     std::atomic<unsigned> retiredRead { 0 }, retiredWrite { 0 };
     std::atomic<int> swaps { 0 };
+    std::atomic<bool> busyFlag { false };
 
     SpectralFreeze sf;
     DelayLine pre[2];
@@ -227,6 +230,7 @@ private:
                 ++fadePos;
             }
         if (fading_ && fadePos >= fadeLen) finishSwap();
+        busyFlag.store (warming || fading_, std::memory_order_relaxed);
 
         // freeze: the wet sound is held and replaces itself while the hold is on
         sf.process (wl.data(), wr.data(), fl.data(), fr.data(), m, env.data());
