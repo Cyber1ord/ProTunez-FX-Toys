@@ -1,20 +1,24 @@
 // Tests for the creative effects (v0.6 Tasks 11-18): Echo engines first. No JUCE needed.
+#include "../Source/DSP/Convolver.h"
 #include "../Source/DSP/Echo.h"
 #include "../Source/DSP/Fft.h"
 #include "../Source/DSP/Freeze.h"
 #include "../Source/DSP/Grains.h"
 #include "../Source/DSP/SpectralFreeze.h"
 #include "../Source/DSP/SincReader.h"
+#include "../Source/DSP/Space.h"
 #include "../Source/DSP/Stutter.h"
 #include "EchoGolden.h"
 #include "TestSignals.h"
 #include <algorithm>
+#include <atomic>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <new>
 #include <vector>
 
 using namespace ptfx;
@@ -1412,5 +1416,339 @@ TEST_CASE ("Grains: densest setting under 250 ms per second, no dropped grains, 
         REQUIRE (e.droppedGrains() == 0);
         REQUIRE (allFinite (body));
         REQUIRE (rms (body.l, 24000, 48000) > 0.01f);
+    }
+}
+
+// ================================================================ v0.6 Task 18: Space convolution engine
+// Test-only allocation counter: counts only while gCountAllocs is set (around the audio calls).
+namespace
+{
+std::atomic<bool> gCountAllocs { false };
+std::atomic<long> gAllocs { 0 };
+} // namespace
+
+void* operator new (std::size_t n)
+{
+    if (gCountAllocs.load (std::memory_order_relaxed)) gAllocs.fetch_add (1, std::memory_order_relaxed);
+    if (void* p = std::malloc (n != 0 ? n : 1)) return p;
+    throw std::bad_alloc();
+}
+void operator delete (void* p) noexcept { std::free (p); }
+void operator delete (void* p, std::size_t) noexcept { std::free (p); }
+
+namespace
+{
+struct Lcg
+{
+    std::uint32_t s;
+    explicit Lcg (std::uint32_t seed) : s (seed) {}
+    std::uint32_t next() { s = s * 1664525u + 1013904223u; return s >> 8; }
+    float uni() { return (float) next() / 8388608.0f - 1.0f; }           // -1..1
+    int range (int lo, int hi) { return lo + (int) (next() % (std::uint32_t) (hi - lo + 1)); }
+};
+
+/** ch channels of noise, length len, scaled so that the IR energy is about 1; tauSec > 0 gives an exponential decay (60 dB over tauSec). */
+std::vector<std::vector<float>> noiseIr (int ch, int len, Lcg& r, double sr, double tauSec = 0.0)
+{
+    std::vector<std::vector<float>> ir ((size_t) ch, std::vector<float> ((size_t) len));
+    for (auto& c : ir)
+    {
+        double e = 0.0;
+        for (int i = 0; i < len; ++i)
+        {
+            const double g = tauSec > 0.0 ? std::exp (-6.907755 * (double) i / (tauSec * sr)) : 1.0;
+            c[(size_t) i] = (float) ((double) r.uni() * g);
+            e += (double) c[(size_t) i] * c[(size_t) i];
+        }
+        const float sc = (float) (1.0 / std::sqrt (std::max (e, 1.0e-9)));
+        for (auto& v : c) v *= sc;
+    }
+    return ir;
+}
+
+std::unique_ptr<IrKernel> buildKernel (const std::vector<std::vector<float>>& ir, int B)
+{
+    std::vector<const float*> p;
+    for (const auto& c : ir) p.push_back (c.data());
+    return IrKernel::build (p.data(), (int) ir.size(), (int) ir[0].size(), B);
+}
+
+/** sum_k h[k] x[t - k] in double. */
+double directAt (const std::vector<float>& x, const std::vector<float>& h, long t)
+{
+    const long kmin = std::max (0L, t - (long) x.size() + 1), kmax = std::min ((long) h.size() - 1, t);
+    double acc = 0.0;
+    for (long k = kmin; k <= kmax; ++k) acc += (double) h[(size_t) k] * (double) x[(size_t) (t - k)];
+    return acc;
+}
+
+/** Output o of the true-stereo / stereo / mono mapping at time t (channels as IrKernel documents: 4 ch = LL, LR, RL, RR, index = in * 2 + out). */
+double directOut (const std::vector<std::vector<float>>& ir, const Stereo& x, int o, long t)
+{
+    const std::vector<float>* in[2] = { &x.l, &x.r };
+    const int ch = (int) ir.size();
+    if (ch == 1) return directAt (*in[o], ir[0], t);
+    if (ch == 2) return directAt (*in[o], ir[(size_t) o], t);
+    return directAt (*in[0], ir[(size_t) (0 * 2 + o)], t) + directAt (*in[1], ir[(size_t) (1 * 2 + o)], t);
+}
+
+Space::Params wetOnly()
+{
+    Space::Params p;
+    p.mix = 1.0f;
+    return p;
+}
+} // namespace
+
+TEST_CASE ("Convolver: matches direct convolution within -100 dB")
+{
+    Lcg rng (20260601);
+    double worstEver = 0.0;
+    for (double sr : { 44100.0, 48000.0, 96000.0 })
+        for (double irSec : { 0.1, 3.0 })
+            for (int ch : { 1, 2, 4 })
+            {
+                INFO ("sr " << sr << " ir " << irSec << " s, " << ch << " ch");
+                const int B = Space::partitionFor (sr);
+                const int M = (int) (irSec * sr);
+                const auto ir = noiseIr (ch, M, rng, sr);
+                auto kernel = buildKernel (ir, B);
+                REQUIRE (kernel != nullptr);
+
+                const int Lx = (int) sr, total = Lx + M + 3 * B;
+                Stereo x (total);
+                for (int i = 0; i < Lx; ++i) { x.l[(size_t) i] = 0.5f * rng.uni(); x.r[(size_t) i] = 0.5f * rng.uni(); }
+                Stereo y (total);
+
+                PartitionedConvolver c;
+                c.prepare (sr, B, 4.0);
+                c.setKernel (kernel.get());
+                for (int pos = 0; pos < total;)
+                {
+                    const int n = std::min (rng.range (1, 4096), total - pos);
+                    c.process (x.l.data() + pos, x.r.data() + pos, y.l.data() + pos, y.r.data() + pos, n);
+                    pos += n;
+                }
+
+                // reference at the start, at every partition edge and at random places (direct convolution costs M per sample)
+                std::vector<long> at;
+                for (long t = 0; t < 2 * B; t += 5) at.push_back (t);
+                for (long k = 1; k < 80; ++k) for (long d = -1; d <= 1; ++d) at.push_back (k * B + d);
+                for (long q = 0; q < 60; ++q) for (long d = -1; d <= 1; ++d) at.push_back (16L * B + q * 8L * B + d);
+                for (int q = 0; q < 700; ++q) at.push_back (rng.range (0, total - B - 1));
+                double worst = 0.0, pk = 0.0;
+                for (long t : at)
+                {
+                    if (t < 0 || t >= total - B) continue;
+                    const double dl = directOut (ir, x, 0, t), dr = directOut (ir, x, 1, t);
+                    worst = std::max ({ worst, std::fabs ((double) y.l[(size_t) (t + B)] - dl), std::fabs ((double) y.r[(size_t) (t + B)] - dr) });
+                    pk = std::max ({ pk, std::fabs (dl), std::fabs (dr) });
+                }
+                REQUIRE (pk > 0.05);
+                worstEver = std::max (worstEver, worst / pk);
+                INFO ("error " << worst / pk);
+                REQUIRE (worst / pk < 1.0e-5);
+            }
+    std::printf ("Convolver worst error against direct convolution: %.2e of peak (bound 1e-5)\n", worstEver);
+}
+
+TEST_CASE ("Convolver: latency is exactly B and Space reports it")
+{
+    for (double sr : { 44100.0, 48000.0, 88200.0, 96000.0, 192000.0 })
+    {
+        INFO ("sr " << sr);
+        const int B = Space::partitionFor (sr);
+        const int L = std::max (36, VoiceCore::latencyFor (sr));
+        REQUIRE (B <= L);
+        REQUIRE (B * 2 > L); // the largest power of two not above L
+
+        // an impulse with later taps in the head and in the tail partitions
+        std::vector<float> h ((size_t) (40 * B), 0.0f);
+        h[0] = 1.0f; h[(size_t) (3 * B + 7)] = 0.5f; h[(size_t) (20 * B + 1)] = 0.25f; h[(size_t) (35 * B)] = 0.125f;
+        auto kernel = buildKernel ({ h, h }, B);
+        REQUIRE (kernel != nullptr);
+        const int total = 80 * B, t0 = 100;
+        Stereo in (total);
+        in.l[(size_t) t0] = in.r[(size_t) t0] = 1.0f;
+
+        PartitionedConvolver c;
+        c.prepare (sr, B, 2.0);
+        REQUIRE (c.latency() == B);
+        c.setKernel (kernel.get());
+        Stereo out (total);
+        for (int pos = 0; pos < total; pos += B)
+            c.process (in.l.data() + pos, in.r.data() + pos, out.l.data() + pos, out.r.data() + pos, std::min (B, total - pos));
+        for (int i = 0; i < t0 + B; ++i) REQUIRE (std::fabs (out.l[(size_t) i]) < 1.0e-6f); // FFT round-off only (measured about 3e-9)
+        REQUIRE (std::fabs (out.l[(size_t) (t0 + B)] - 1.0f) < 1.0e-5f);
+        REQUIRE (std::fabs (out.l[(size_t) (t0 + B + 3 * B + 7)] - 0.5f) < 1.0e-5f);
+        REQUIRE (std::fabs (out.l[(size_t) (t0 + B + 20 * B + 1)] - 0.25f) < 1.0e-5f);
+        REQUIRE (std::fabs (out.r[(size_t) (t0 + B + 35 * B)] - 0.125f) < 1.0e-5f);
+
+        // Space: the same impulse, wet and (delayed) dry both land at t0 + latency
+        Space sp;
+        Space::Params p = wetOnly(); p.mix = 0.5f;
+        sp.setParams (p);
+        sp.prepare (sr, kBlock);
+        REQUIRE (sp.latency() == B);
+        REQUIRE (sp.latency() <= L);
+        sp.setKernel (kernel.get());
+        Stereo so (total);
+        so.l = in.l; so.r = in.r;
+        run (sp, so);
+        int first = -1;
+        for (int i = 0; i < total && first < 0; ++i) if (std::fabs (so.l[(size_t) i]) > 1.0e-4f) first = i;
+        REQUIRE (first == t0 + B);
+    }
+}
+
+TEST_CASE ("Convolver: tail work is spread so no block does more than 1.3x the average")
+{
+    constexpr double sr = 48000.0;
+    const int B = Space::partitionFor (sr);
+    Lcg rng (7);
+    const auto ir = noiseIr (2, (int) (10.0 * sr), rng, sr, 4.0);
+    auto kernel = buildKernel (ir, B);
+    REQUIRE (kernel != nullptr);
+    PartitionedConvolver c;
+    c.prepare (sr, B, 10.0);
+    c.setKernel (kernel.get());
+    Stereo in = whiteFs (2 * 48000, 0.3f, sr), out (2 * 48000);
+    double sum = 0.0, mx = 0.0;
+    int blocks = 0;
+    for (int pos = 0; pos + B <= (int) in.l.size(); pos += B)
+    {
+        c.process (in.l.data() + pos, in.r.data() + pos, out.l.data() + pos, out.r.data() + pos, B);
+        const double ops = (double) c.opsThisBlock();
+        sum += ops; mx = std::max (mx, ops); ++blocks;
+    }
+    const double avg = sum / blocks;
+    std::printf ("Convolver 10 s stereo IR, %d blocks: average %.0f ops, worst block %.0f ops, ratio %.3f (bound 1.3)\n", blocks, avg, mx, mx / avg);
+    REQUIRE (avg > 0.0);
+    REQUIRE (mx <= 1.3 * avg);
+}
+
+TEST_CASE ("Space: kernel swaps cross-fade over 50 ms without a click and never allocate on the audio thread")
+{
+    constexpr double sr = 48000.0;
+    const int B = Space::partitionFor (sr);
+    Lcg rng (99);
+    const auto irA = noiseIr (2, (int) (0.45 * sr), rng, sr, 0.45), irB = noiseIr (2, (int) (0.6 * sr), rng, sr, 0.6);
+    auto kA = buildKernel (irA, B), kB = buildKernel (irB, B);
+    REQUIRE (kA != nullptr);
+    REQUIRE (kB != nullptr);
+
+    Space sp;
+    sp.setParams (wetOnly());
+    sp.prepare (sr, kBlock);
+    sp.setKernel (kA.get());
+
+    const int total = (int) (3.5 * sr), swapAt = (int) (1.0 * sr);
+    Stereo s = sineFs (total, 1000.0f, 0.3f, sr);
+    long allocs = 0;
+    int fadeFirst = -1, fadeLast = -1;
+    const IrKernel* retired = nullptr;
+    bool requested = false;
+    for (int i = 0; i < total; i += kBlock)
+    {
+        if (! requested && i >= swapAt) { requested = true; REQUIRE (sp.setKernel (kB.get()) == nullptr); }
+        const long before = gAllocs.load();
+        gCountAllocs = true;
+        sp.process (s.l.data() + i, s.r.data() + i, std::min (kBlock, total - i));
+        gCountAllocs = false;
+        allocs += gAllocs.load() - before;
+        if (sp.fading()) { if (fadeFirst < 0) fadeFirst = i; fadeLast = i; }
+        if (const IrKernel* r = sp.takeRetired()) retired = r;
+    }
+    REQUIRE (allocs == 0);
+    REQUIRE (sp.swapCount() == 2); // the first kernel went in at once (nothing had been played); the second one cross-faded
+    REQUIRE (retired == kA.get()); // the old kernel is handed back, never freed by the audio thread
+    REQUIRE (fadeFirst > swapAt);
+    const int fadeBlocks = (fadeLast - fadeFirst) / kBlock + 1, want = (int) std::lround (0.050 * sr / kBlock);
+    INFO ("fade lasted " << fadeBlocks << " blocks of " << kBlock);
+    REQUIRE (std::abs (fadeBlocks - want) <= 1);
+
+    const size_t a = (size_t) (0.7 * sr), fadeEnd = (size_t) fadeLast + kBlock;
+    const auto stepOf = [&] (size_t from, size_t to) { return maxStep (std::vector<float> (s.l.begin() + (long) from, s.l.begin() + (long) to)); };
+    const float before = stepOf (a, (size_t) fadeFirst - kBlock), after = stepOf (fadeEnd + kBlock, (size_t) total);
+    const float during = stepOf ((size_t) fadeFirst - kBlock, fadeEnd + kBlock);
+    INFO ("steady steps " << before << " / " << after << ", during the swap " << during);
+    REQUIRE (before > 0.01f);
+    REQUIRE (after > 0.01f);
+    REQUIRE (during <= 1.15f * std::max (before, after));
+    // the two kernels really sound different at 1 kHz, so this was a real swap
+    const float ampBefore = level (s.l, 1000.0f, a, (size_t) fadeFirst - kBlock, sr), ampAfter = level (s.l, 1000.0f, fadeEnd + kBlock, (size_t) total, sr);
+    REQUIRE (std::fabs (ampBefore - ampAfter) > 0.02f * std::max (ampBefore, ampAfter));
+}
+
+TEST_CASE ("Space: 10 s stereo IR under 250 ms per second (target 120); 10 s true stereo target 200")
+{
+    constexpr double sr = 48000.0;
+    const int B = Space::partitionFor (sr);
+    for (int ch : { 2, 4 })
+    {
+        Lcg rng (31 + (std::uint32_t) ch);
+        const auto ir = noiseIr (ch, (int) (10.0 * sr), rng, sr, 6.0);
+        auto kernel = buildKernel (ir, B);
+        REQUIRE (kernel != nullptr);
+        Space sp;
+        sp.setParams (wetOnly());
+        sp.prepare (sr, kBlock);
+        sp.setKernel (kernel.get());
+        Stereo head = whiteFs (3 * 48000, 0.2f, sr), body = whiteFs (48000, 0.2f, sr);
+        run (sp, head); // warm: the kernel is live and the FDLs are full
+        const auto t0 = std::chrono::steady_clock::now();
+        run (sp, body);
+        const double ms = std::chrono::duration<double, std::milli> (std::chrono::steady_clock::now() - t0).count();
+        std::printf ("Space 10 s %s IR: %.1f ms per second (target %d, guard 250 / 500 on CI)\n", ch == 2 ? "stereo" : "true-stereo", ms, ch == 2 ? 120 : 200);
+        REQUIRE (allFinite (body));
+        REQUIRE (rms (body.l, 24000, 48000) > 0.001f);
+        REQUIRE (ms < (std::getenv ("CI") ? 500.0 : 250.0));
+    }
+}
+
+TEST_CASE ("Space: exact silence after the tail and finite at extreme settings")
+{
+    for (double sr : { 44100.0, 48000.0, 96000.0 })
+    {
+        INFO ("sr " << sr);
+        const int B = Space::partitionFor (sr);
+        Lcg rng (5);
+        const auto ir = noiseIr (2, (int) (0.7 * sr), rng, sr, 0.7);
+        auto kernel = buildKernel (ir, B);
+        REQUIRE (kernel != nullptr);
+        {
+            // a loud burst, then nothing: the tail rings, then it is exactly zero
+            const int total = (int) (4.0 * sr), burst = (int) (0.1 * sr);
+            Stereo s = whiteFs (total, 0.8f, sr);
+            std::fill (s.l.begin() + burst, s.l.end(), 0.0f);
+            std::fill (s.r.begin() + burst, s.r.end(), 0.0f);
+            Space sp;
+            Space::Params p = wetOnly(); p.preDelayMs = 40.0f; p.width = 1.6f; p.lowCutHz = 120.0f; p.highCutHz = 9000.0f; p.duck = 0.5f;
+            sp.setParams (p);
+            sp.prepare (sr, kBlock);
+            sp.setKernel (kernel.get());
+            run (sp, s);
+            REQUIRE (allFinite (s));
+            REQUIRE (rms (s.l, (size_t) (0.25 * sr), (size_t) (0.45 * sr)) > 1.0e-3f); // the tail exists
+            const size_t end = (size_t) ((0.1 + 0.7 + 0.040) * sr) + (size_t) (2 * B) + 4096;
+            float tail = 0.0f;
+            for (size_t i = end; i < s.l.size(); ++i) tail = std::max (tail, std::max (std::fabs (s.l[i]), std::fabs (s.r[i])));
+            INFO ("tail peak " << tail);
+            REQUIRE (tail < 1.0e-6f);
+        }
+        {
+            // extreme settings stay finite, with the freeze switched on and off
+            Stereo s = whiteFs ((int) (3.0 * sr), 0.9f, sr);
+            Space sp;
+            Space::Params p = wetOnly();
+            p.inDb = 24.0f; p.outDb = 24.0f; p.preDelayMs = 250.0f; p.width = 2.0f; p.lowCutHz = 1000.0f; p.highCutHz = 1000.0f; p.duck = 1.0f;
+            sp.setParams (p);
+            sp.prepare (sr, kBlock);
+            sp.setKernel (kernel.get());
+            run (sp, s, [&] (size_t i) { Space::Params q = p; q.freeze = (i >= (size_t) sr && i < (size_t) (2 * sr)); sp.setParams (q); });
+            REQUIRE (allFinite (s));
+            REQUIRE (peak (s.l) < 1.0e4f);
+            REQUIRE (peak (s.r) < 1.0e4f);
+        }
     }
 }
