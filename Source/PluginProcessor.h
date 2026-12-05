@@ -143,9 +143,28 @@ public:
     int getReportedLatency() const { return lat; }
 
     juce::AudioProcessorValueTreeState apvts;
+    /** Space's user IR file (full path, "" = none), kept in the session as property "spaceIrPath" and carried by user presets. Message thread. */
+    void setSpaceIrPath (const juce::String& path)
+    {
+        if (path.isEmpty()) apvts.state.removeProperty ("spaceIrPath", nullptr);
+        else apvts.state.setProperty ("spaceIrPath", path, nullptr);
+    }
+    juce::String getSpaceIrPath() const { return apvts.state.getProperty ("spaceIrPath").toString(); }
+    /** What a preset stores besides the parameters: Echo's rhythm pattern, Space's IR path. */
+    juce::String getPresetExtra (ptfx::EffectId e) const
+    {
+        if (e == ptfx::EffectId::echo) return apvts.state.getProperty ("echoPattern").toString();
+        if (e == ptfx::EffectId::space) return getSpaceIrPath();
+        return {};
+    }
+    void setPresetExtra (ptfx::EffectId e, const juce::String& s)
+    {
+        if (e == ptfx::EffectId::echo) setEchoPatternString (s);
+        else if (e == ptfx::EffectId::space) setSpaceIrPath (s);
+    }
     ptfx::PresetManager presets { apvts, [this] { return getActiveEffect(); }, ptfx::PresetManager::defaultUserRoot(),
-                                  [this] (ptfx::EffectId e) { return e == ptfx::EffectId::echo ? apvts.state.getProperty ("echoPattern").toString() : juce::String(); },
-                                  [this] (ptfx::EffectId e, const juce::String& s) { if (e == ptfx::EffectId::echo) setEchoPatternString (s); } };
+                                  [this] (ptfx::EffectId e) { return getPresetExtra (e); },
+                                  [this] (ptfx::EffectId e, const juce::String& s) { setPresetExtra (e, s); } };
 
     static juce::AudioProcessorValueTreeState::ParameterLayout createLayout();
 

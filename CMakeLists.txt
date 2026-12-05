@@ -48,6 +48,7 @@ if(PTFX_BUILD_PLUGIN)
     target_sources(ProTunezFXToys PRIVATE
         Source/PluginProcessor.cpp
         Source/PresetManager.cpp
+        Source/IrLoader.cpp
         Source/FactoryPresets.cpp
         Source/UI/Theme.cpp
         Source/UI/Widgets.cpp

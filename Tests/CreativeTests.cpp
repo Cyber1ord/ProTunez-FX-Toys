@@ -4,6 +4,7 @@
 #include "../Source/DSP/Fft.h"
 #include "../Source/DSP/Freeze.h"
 #include "../Source/DSP/Grains.h"
+#include "../Source/DSP/IrTools.h"
 #include "../Source/DSP/SpectralFreeze.h"
 #include "../Source/DSP/SincReader.h"
 #include "../Source/DSP/Space.h"
@@ -16,6 +17,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <chrono>
 #include <cmath>
+#include <complex>
 #include <cstdio>
 #include <cstdlib>
 #include <new>
@@ -1751,4 +1753,171 @@ TEST_CASE ("Space: exact silence after the tail and finite at extreme settings")
             REQUIRE (peak (s.r) < 1.0e4f);
         }
     }
+}
+
+// ================================================================ v0.6 Task 19: IR tools (resampling, Schroeder RT60, Size / Decay / Damp)
+namespace
+{
+using irtools::Channels;
+
+Channels expIr (double sr, double rt, double lenSec, std::uint32_t seed, int ch = 1)
+{
+    Lcg r (seed);
+    return noiseIr (ch, (int) (lenSec * sr), r, sr, rt);
+}
+
+/** Zero-phase (forward-backward) RBJ band-pass, test-local so the unit under test is not used to measure itself. */
+std::vector<float> bandPassZP (const std::vector<float>& x, double sr, double f0, double q)
+{
+    const double w = kTwoPi * f0 / sr, al = std::sin (w) / (2.0 * q), a0 = 1.0 + al;
+    const double b0 = al / a0, b2 = -al / a0, a1 = -2.0 * std::cos (w) / a0, a2 = (1.0 - al) / a0;
+    std::vector<double> y (x.size() + (size_t) (0.3 * sr), 0.0);
+    for (size_t i = 0; i < x.size(); ++i) y[i] = x[i];
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        double x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+        for (auto& v : y) { const double o = b0 * v + b2 * x2 - a1 * y1 - a2 * y2; x2 = x1; x1 = v; y2 = y1; y1 = o; v = o; }
+        std::reverse (y.begin(), y.end());
+    }
+    std::vector<float> o (y.size());
+    for (size_t i = 0; i < y.size(); ++i) o[i] = (float) y[i];
+    return o;
+}
+
+double bandRt (const Channels& ir, double sr, double f0)
+{
+    Channels b;
+    for (auto& c : ir) b.push_back (bandPassZP (c, sr, f0, 4.0));
+    return irtools::schroederRt60 (b, sr);
+}
+
+/** Mean |DTFT|^2 / sr^2 over 8 frequencies in [lo, hi], in dB. The DTFT / sr is the same number for any sampling of one band-limited signal. */
+double bandDb (const std::vector<float>& x, double sr, double lo, double hi)
+{
+    double acc = 0.0;
+    for (int k = 0; k < 8; ++k)
+    {
+        const double f = lo + (hi - lo) * (k + 0.5) / 8.0, w = kTwoPi * f / sr;
+        const std::complex<double> rot = std::polar (1.0, -w);
+        std::complex<double> ph (1.0, 0.0), s (0.0, 0.0);
+        for (size_t i = 0; i < x.size(); ++i) { s += (double) x[i] * ph; ph *= rot; }
+        acc += std::norm (s) / (sr * sr);
+    }
+    return 10.0 * std::log10 (acc / 8.0 + 1.0e-30);
+}
+}
+
+TEST_CASE ("IrTools: a 44.1 kHz IR resampled to 48 kHz keeps its decay within 1 % and its spectrum within 0.5 dB to 18 kHz")
+{
+    struct Path { double from, to; };
+    for (const Path pth : { Path { 44100.0, 48000.0 }, Path { 48000.0, 96000.0 }, Path { 48000.0, 44100.0 } })
+    {
+        INFO ("from " << pth.from << " to " << pth.to);
+        const auto ir = expIr (pth.from, 0.8, 1.6, 77);
+        const auto out = irtools::resampleSinc (ir[0], pth.from, pth.to);
+        REQUIRE (std::abs ((double) out.size() - (double) ir[0].size() * pth.to / pth.from) <= 2.0);
+        const double rtIn = irtools::schroederRt60 (ir, pth.from), rtOut = irtools::schroederRt60 ({ out }, pth.to);
+        INFO ("rt in " << rtIn << " out " << rtOut);
+        REQUIRE (rtIn > 0.7);
+        REQUIRE (std::abs (rtOut / rtIn - 1.0) < 0.01);
+        double worst = 0.0;
+        for (double c = 1000.0; c <= 17500.0; c += 2000.0)
+            worst = std::max (worst, std::abs (bandDb (out, pth.to, c - 500.0, c + 500.0) - bandDb (ir[0], pth.from, c - 500.0, c + 500.0)));
+        std::printf ("resample %.0f -> %.0f: RT %.4f -> %.4f s, worst band error %.3f dB\n", pth.from, pth.to, rtIn, rtOut, worst);
+        REQUIRE (worst < 0.5);
+    }
+}
+
+TEST_CASE ("IrTools: Schroeder RT60 of a synthetic exponential IR is right within 3 %")
+{
+    for (double sr : { 44100.0, 48000.0 })
+        for (double rt : { 0.5, 2.0, 6.0 })
+        {
+            const auto ir = expIr (sr, rt, 2.0 * rt, 5 + (std::uint32_t) rt);
+            const double m = irtools::schroederRt60 (ir, sr);
+            INFO ("sr " << sr << " rt " << rt << " measured " << m);
+            REQUIRE (std::abs (m / rt - 1.0) < 0.03);
+        }
+}
+
+TEST_CASE ("Space Decay 50 % halves the RT60 within 10 %, 200 % doubles it within 10 %")
+{
+    const double sr = 48000.0;
+    for (double d : { 0.5, 1.0, 2.0 })
+    {
+        auto ir = expIr (sr, 1.5, 3.75, 21, 2);
+        const double before = irtools::schroederRt60 (ir, sr);
+        irtools::Shape sh; sh.decay = d;
+        irtools::shapeIr (ir, sr, sh);
+        const double after = irtools::schroederRt60 (ir, sr);
+        std::printf ("Decay %.0f %%: RT60 %.3f -> %.3f s (x%.3f)\n", d * 100.0, before, after, after / before);
+        REQUIRE (std::abs (after / (before * d) - 1.0) < (d == 1.0 ? 0.02 : 0.10));
+    }
+}
+
+TEST_CASE ("Space Size 120 % lengthens the RT60 1.2x within 5 %")
+{
+    const double sr = 48000.0;
+    for (double s : { 0.5, 1.2, 1.5 })
+    {
+        auto ir = expIr (sr, 1.2, 3.0, 22, 2);
+        const double before = irtools::schroederRt60 (ir, sr);
+        const size_t n0 = ir[0].size();
+        irtools::Shape sh; sh.size = s;
+        irtools::shapeIr (ir, sr, sh);
+        const double after = irtools::schroederRt60 (ir, sr);
+        std::printf ("Size %.0f %%: RT60 %.3f -> %.3f s (x%.3f)\n", s * 100.0, before, after, after / before);
+        REQUIRE (std::abs ((double) ir[0].size() / ((double) n0 * s) - 1.0) < 0.001);
+        REQUIRE (std::abs (after / (before * s) - 1.0) < 0.05);
+    }
+}
+
+TEST_CASE ("Space High Damp 50 % halves the 8 kHz RT60 against 1 kHz within 15 %")
+{
+    const double sr = 48000.0;
+    const auto base = expIr (sr, 1.5, 3.75, 23, 4);
+    const double ref = bandRt (base, sr, 8000.0) / bandRt (base, sr, 1000.0);
+    REQUIRE (std::abs (ref - 1.0) < 0.1); // the test IR decays alike at every frequency
+    for (double hi : { 0.5, 1.5 })
+    {
+        auto ir = base;
+        irtools::Shape sh; sh.dampHi = hi;
+        irtools::shapeIr (ir, sr, sh);
+        const double r8 = bandRt (ir, sr, 8000.0), r1 = bandRt (ir, sr, 1000.0);
+        std::printf ("High Damp %.0f %%: RT60 8 kHz %.3f s, 1 kHz %.3f s, ratio change x%.3f\n", hi * 100.0, r8, r1, r8 / r1 / ref);
+        REQUIRE (std::abs (r8 / r1 / ref - hi) < 0.15 * hi);
+    }
+    // Low Damp: the same on the low side (100 Hz against 1 kHz), within 20 %
+    for (double lo : { 0.5, 1.5 })
+    {
+        auto ir = base;
+        irtools::Shape sh; sh.dampLo = lo;
+        irtools::shapeIr (ir, sr, sh);
+        const double r1 = bandRt (ir, sr, 1000.0), rl = bandRt (ir, sr, 100.0), refL = bandRt (base, sr, 100.0) / bandRt (base, sr, 1000.0);
+        std::printf ("Low Damp %.0f %%: RT60 100 Hz %.3f s, 1 kHz %.3f s, ratio change x%.3f\n", lo * 100.0, rl, r1, rl / r1 / refL);
+        REQUIRE (std::abs (rl / r1 / refL - lo) < 0.20 * lo);
+    }
+}
+
+TEST_CASE ("IrTools: equal-energy normalisation and shape order")
+{
+    const double sr = 48000.0;
+    Lcg r (3);
+    auto a = noiseIr (2, 48000, r, sr, 0.6), b = noiseIr (1, 30000, r, sr, 0.3), c = noiseIr (4, 20000, r, sr, 0.9);
+    for (auto& x : b[0]) x *= 7.0f;
+    for (auto* ir : { &a, &b, &c })
+    {
+        irtools::normaliseEnergy (*ir);
+        double e = 0.0;
+        for (auto& ch : *ir) for (float v : ch) e += (double) v * v;
+        e /= ir->size() == 4 ? 2.0 : (double) ir->size() == 1 ? 1.0 : (double) ir->size();
+        REQUIRE (e == Approx (irtools::kReferenceEnergy).epsilon (1.0e-3));
+    }
+    // Start trims the front, Reverse turns the shaped IR round
+    auto x = expIr (sr, 1.0, 2.0, 9, 1);
+    irtools::Shape sh; sh.startMs = 100.0; sh.reverse = true;
+    auto y = x;
+    irtools::shapeIr (y, sr, sh);
+    REQUIRE (y[0].size() == x[0].size() - 4800);
+    REQUIRE (std::fabs (y[0].back()) > std::fabs (y[0].front()));
 }

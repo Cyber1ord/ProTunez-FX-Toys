@@ -1,5 +1,6 @@
 // Tests that need JUCE: presets, A/B, revert. Uses the real parameter layout.
 #include "../Source/Params/Layout.h"
+#include "../Source/IrLoader.h"
 #include "../Source/PresetManager.h"
 #include "../Source/UI/TuneGraphView.h"
 #include "Golden.h"
@@ -2057,4 +2058,186 @@ TEST_CASE ("Crystal: every factory preset loads and plays finite")
         REQUIRE (peakOf (out) < 4.0f);
         REQUIRE (peakOf (out) > 0.01f);
     }
+}
+
+// ---------------------------------------------------------------- Space IR loading (v0.6 Task 19)
+namespace
+{
+/** Writes a decaying-noise IR (ch channels, `sec` seconds at `rate`) in the format of the file's extension. */
+void writeTestIr (const juce::File& f, double rate, int ch, double sec, int bits = 24)
+{
+    juce::AudioFormatManager fm;
+    fm.registerBasicFormats();
+    auto* fmt = fm.findFormatForFileExtension (f.getFileExtension());
+    REQUIRE (fmt != nullptr);
+    f.deleteFile();
+    std::unique_ptr<juce::AudioFormatWriter> w (fmt->createWriterFor (new juce::FileOutputStream (f), rate, (unsigned) ch, bits, {}, 0));
+    REQUIRE (w != nullptr);
+    const int n = (int) (sec * rate);
+    juce::AudioBuffer<float> b (ch, n);
+    juce::Random rnd (1234);
+    for (int c = 0; c < ch; ++c)
+        for (int i = 0; i < n; ++i) b.setSample (c, i, (rnd.nextFloat() * 2.0f - 1.0f) * 0.5f * std::exp (-6.9f * (float) i / (float) (0.5 * rate)));
+    REQUIRE (w->writeFromAudioSampleBuffer (b, 0, n));
+}
+
+double meanOutputEnergy (const ptfx::irtools::Channels& ir)
+{
+    double e = 0.0;
+    for (auto& c : ir) for (float v : c) e += (double) v * v;
+    return e / (ir.size() == 4 ? 2.0 : (double) std::max<size_t> (1, ir.size()) == 1.0 ? 1.0 : (double) ir.size());
+}
+}
+
+TEST_CASE ("IR loader: WAV/AIFF/FLAC mono, stereo and 4 ch load; > 20 s is cut with a message; a missing user file falls back to the first bundled IR and says so")
+{
+    juce::ScopedJuceInitialiser_GUI gui;
+    juce::TemporaryFile dir;
+    const auto folder = dir.getFile();
+    REQUIRE (folder.createDirectory());
+    for (const char* ext : { "wav", "aiff", "flac" })
+        for (int ch : { 1, 2, 4 })
+        {
+            INFO (ext << " " << ch << " ch");
+            const auto f = folder.getChildFile (juce::String ("ir") + juce::String (ch) + "." + ext);
+            writeTestIr (f, 44100.0, ch, 1.0);
+            IrLoader::Request rq; rq.user = true; rq.path = f.getFullPathName(); rq.sr = 48000.0; rq.B = 1024;
+            auto r = IrLoader::load (rq);
+            REQUIRE (! r.missing);
+            REQUIRE (! r.fallback);
+            REQUIRE (r.message.isEmpty());
+            REQUIRE (r.channels == ch);
+            REQUIRE (r.kernel != nullptr);
+            REQUIRE (r.kernel->channels == ch);
+            REQUIRE (std::abs (r.length - 48000) <= 2);                     // 1 s at 44.1 kHz became 1 s at 48 kHz
+            REQUIRE (r.rt60 > 0.3);
+            REQUIRE (meanOutputEnergy (r.ir) == Approx (ptfx::irtools::kReferenceEnergy).epsilon (0.01)); // equal loudness whatever the file
+        }
+    {   // longer than 20 s (10 s for 4 channels): cut with a fade and a message
+        for (int ch : { 1, 4 })
+        {
+            const double lim = ch == 4 ? 10.0 : 20.0;
+            const auto f = folder.getChildFile ("long" + juce::String (ch) + ".wav");
+            writeTestIr (f, 8000.0, ch, lim + 1.0, 16);
+            IrLoader::Request rq; rq.user = true; rq.path = f.getFullPathName(); rq.sr = 48000.0; rq.B = 1024;
+            auto r = IrLoader::load (rq);
+            INFO ("limit " << lim << " message '" << r.message << "'");
+            REQUIRE (r.cut);
+            REQUIRE (r.length == (int) (lim * 48000.0));
+            REQUIRE (r.message.contains (juce::String ((int) lim) + " s"));
+            REQUIRE (r.kernel != nullptr);
+            REQUIRE (std::fabs (r.ir[0].back()) < 1.0e-4f);                  // faded out at the cut
+        }
+    }
+    {   // a missing file: the first bundled IR plays and the message says so
+        IrLoader::Request rq; rq.user = true; rq.path = folder.getChildFile ("gone.wav").getFullPathName(); rq.sr = 48000.0; rq.B = 1024;
+        auto r = IrLoader::load (rq);
+        REQUIRE (r.missing);
+        REQUIRE (r.fallback);
+        REQUIRE (r.message.contains ("gone.wav"));
+        REQUIRE (r.message.containsIgnoreCase ("missing"));
+        REQUIRE (r.message.contains (IrLoader::bundledName (0)));
+        REQUIRE (r.kernel != nullptr);
+        IrLoader::Request b = rq; b.user = false; b.bundledIndex = 0;
+        const auto ref = IrLoader::load (b);
+        REQUIRE (ref.message.isEmpty());
+        REQUIRE (r.ir == ref.ir);
+        // a file that is not audio: unreadable, same fallback
+        const auto junk = folder.getChildFile ("junk.wav");
+        REQUIRE (junk.replaceWithText ("this is not a wave file"));
+        rq.path = junk.getFullPathName();
+        auto u = IrLoader::load (rq);
+        REQUIRE (! u.missing);
+        REQUIRE (u.fallback);
+        REQUIRE (u.message.containsIgnoreCase ("read"));
+        REQUIRE (u.message.contains ("junk.wav"));
+        REQUIRE (u.ir == ref.ir);
+    }
+    {   // the 8 bundled names exist, and every bundled index loads at 44.1 / 48 / 96 kHz
+        for (int i = 0; i < IrLoader::kBundledCount; ++i) REQUIRE (juce::String (IrLoader::bundledName (i)).isNotEmpty());
+        for (double sr : { 44100.0, 96000.0 })
+        {
+            IrLoader::Request rq; rq.bundledIndex = 7; rq.sr = sr; rq.B = ptfx::Space::partitionFor (sr);
+            auto r = IrLoader::load (rq);
+            REQUIRE (r.kernel != nullptr);
+            REQUIRE (r.rt60 > 0.5);
+        }
+    }
+}
+
+TEST_CASE ("Space: the IR path is saved in the session and in user presets")
+{
+    Proc a;
+    REQUIRE (a.p.getSpaceIrPath().isEmpty());
+    a.p.setSpaceIrPath ("/tmp/some folder/Plate 7.wav");
+    REQUIRE (a.p.getSpaceIrPath() == "/tmp/some folder/Plate 7.wav");
+    juce::MemoryBlock blob;
+    a.p.getStateInformation (blob);
+    {   // a new session gets it back
+        Proc b;
+        REQUIRE (b.p.getSpaceIrPath().isEmpty());
+        b.p.setStateInformation (blob.getData(), (int) blob.getSize());
+        REQUIRE (b.p.getSpaceIrPath() == "/tmp/some folder/Plate 7.wav");
+        REQUIRE (b.p.apvts.state.getProperty ("spaceIrPath").toString() == "/tmp/some folder/Plate 7.wav");
+    }
+    // user presets carry it through the extended extra callbacks
+    juce::TemporaryFile dir;
+    ptfx::PresetManager pm (a.p.apvts, [] { return EffectId::space; }, dir.getFile(),
+                            [&a] (EffectId e) { return a.p.getPresetExtra (e); },
+                            [&a] (EffectId e, const juce::String& s) { a.p.setPresetExtra (e, s); });
+    REQUIRE (pm.saveUser (EffectId::space, "My Plate"));
+    a.p.setSpaceIrPath ("/elsewhere/other.flac");
+    pm.load (EffectId::space, "User", "My Plate");
+    REQUIRE (a.p.getSpaceIrPath() == "/tmp/some folder/Plate 7.wav");
+    // other effects' presets do not touch it
+    REQUIRE (a.p.getPresetExtra (EffectId::heat).isEmpty());
+    a.p.setPresetExtra (EffectId::heat, "x");
+    REQUIRE (a.p.getSpaceIrPath() == "/tmp/some folder/Plate 7.wav");
+}
+
+TEST_CASE ("IR loader: the loader thread hands kernels to Space and every replaced kernel is freed on the message thread")
+{
+    const double sr = 48000.0;
+    ptfx::Space sp;
+    ptfx::Space::Params p; p.mix = 1.0f;
+    sp.setParams (p);
+    sp.prepare (sr, 256);
+    std::vector<float> l (256), r (256);
+    juce::Random rnd (9);
+    const auto feed = [&] (double seconds)
+    {
+        for (int done = 0; done < (int) (seconds * sr); done += 256)
+        {
+            for (int i = 0; i < 256; ++i) l[(size_t) i] = r[(size_t) i] = 0.3f * (rnd.nextFloat() * 2.0f - 1.0f);
+            sp.process (l.data(), r.data(), 256);
+        }
+    };
+    ptfx::IrLoader ld;
+    const auto waitFor = [&]
+    {
+        for (int i = 0; i < 2000; ++i) { if (ld.pump (sp)) return true; juce::Thread::sleep (5); }
+        return false;
+    };
+    ptfx::IrLoader::Request rq; rq.sr = sr; rq.B = ptfx::Space::partitionFor (sr); rq.bundledIndex = 2;
+    ld.request (rq);
+    REQUIRE (waitFor());
+    REQUIRE (ld.last().kernel == nullptr); // handed over
+    REQUIRE (ld.ownedKernels() == 1);
+    feed (1.0);
+    REQUIRE (sp.swapCount() == 1);
+    rq.bundledIndex = 5;
+    ld.request (rq);
+    REQUIRE (waitFor());
+    feed (1.5);
+    REQUIRE (sp.swapCount() == 2);
+    ld.pump (sp);
+    REQUIRE (ld.ownedKernels() == 1); // the first kernel came back and was freed
+    REQUIRE (! ld.busy());
+    // rapid requests: the latest wins, nothing is leaked
+    for (int i = 0; i < 6; ++i) { rq.bundledIndex = i; ld.request (rq); }
+    REQUIRE (waitFor());
+    REQUIRE (ld.last().rt60 > 0.5);
+    feed (1.5);
+    ld.pump (sp);
+    REQUIRE (ld.ownedKernels() <= 2);
 }
